@@ -934,4 +934,512 @@ public sealed class HospitalPaymentBillingRegressionTests
         Assert.Equal("Paid", (await db.Billings.AsNoTracking().SingleAsync(b => b.Id == bill.Id)).Status);
         Assert.Equal(1, await db.HospitalPaymentTransactions.AsNoTracking().CountAsync(t => t.BillingId == bill.Id && t.Status == "Captured"));
     }
+
+    [Fact]
+    public async Task HospitalQrGeneration_Bill48TerminationRequestedLifecycle_HandlesRepeatCancelAndReconcileAndFreshRetry()
+    {
+        const decimal billAmount = 195.09m;
+        var patchCallCount = 0;
+        var orderStatusById = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        var paymentStatusByOrderId = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+
+        using var fixture = new TestCmsFixture("Live", httpResponder: req =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            Assert.False(path.EndsWith("/orders/sessions", StringComparison.OrdinalIgnoreCase));
+
+            if (req.Method == HttpMethod.Post && path.EndsWith("/orders", StringComparison.OrdinalIgnoreCase))
+            {
+                var orderId = JsonDocument.Parse(req.Content!.ReadAsStringAsync().GetAwaiter().GetResult()).RootElement.GetProperty("order_id").GetString()!;
+                orderStatusById[orderId] = "ACTIVE";
+                return StubHttpMessageHandler.Json(new
+                {
+                    cf_order_id = $"cf_{orderId}",
+                    order_id = orderId,
+                    order_amount = billAmount,
+                    order_currency = "INR",
+                    order_status = "ACTIVE",
+                    order_expiry_time = DateTimeOffset.UtcNow.AddMinutes(30).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"),
+                    payment_session_id = $"session_b48_{orderId}"
+                });
+            }
+
+            if (req.Method == HttpMethod.Patch && path.Contains("/orders/", StringComparison.OrdinalIgnoreCase))
+            {
+                Interlocked.Increment(ref patchCallCount);
+                var orderId = path.Split('/', StringSplitOptions.RemoveEmptyEntries)[^1];
+                orderStatusById[orderId] = "TERMINATION_REQUESTED";
+                return StubHttpMessageHandler.Json(new
+                {
+                    cf_order_id = $"cf_{orderId}",
+                    order_id = orderId,
+                    order_status = "TERMINATION_REQUESTED"
+                });
+            }
+
+            if (req.Method == HttpMethod.Get && path.EndsWith("/payments", StringComparison.OrdinalIgnoreCase))
+            {
+                var orderId = path.Split('/', StringSplitOptions.RemoveEmptyEntries)[^2];
+                if (!paymentStatusByOrderId.TryGetValue(orderId, out var payStatus))
+                    return StubHttpMessageHandler.Json(Array.Empty<object>());
+
+                return StubHttpMessageHandler.Json(new[]
+                {
+                    new
+                    {
+                        cf_payment_id = $"cf_pay_{orderId}",
+                        order_id = orderId,
+                        payment_amount = billAmount,
+                        payment_currency = "INR",
+                        payment_status = payStatus
+                    }
+                });
+            }
+
+            if (req.Method == HttpMethod.Get && path.Contains("/payments/", StringComparison.OrdinalIgnoreCase))
+            {
+                var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                var orderId = segments[^3];
+                var payStatus = paymentStatusByOrderId[orderId];
+                return StubHttpMessageHandler.Json(new
+                {
+                    cf_payment_id = $"cf_pay_{orderId}",
+                    order_id = orderId,
+                    payment_amount = billAmount,
+                    payment_currency = "INR",
+                    payment_status = payStatus
+                });
+            }
+
+            if (req.Method == HttpMethod.Get && path.Contains("/orders/", StringComparison.OrdinalIgnoreCase))
+            {
+                var orderId = path.Split('/', StringSplitOptions.RemoveEmptyEntries)[^1];
+                var status = orderStatusById[orderId];
+                return StubHttpMessageHandler.Json(new
+                {
+                    cf_order_id = $"cf_{orderId}",
+                    order_id = orderId,
+                    order_amount = billAmount,
+                    order_currency = "INR",
+                    order_status = status,
+                    order_expiry_time = DateTimeOffset.UtcNow.AddMinutes(30).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"),
+                    payment_session_id = $"session_b48_{orderId}"
+                });
+            }
+
+            return StubHttpMessageHandler.Json(new { }, System.Net.HttpStatusCode.NotFound);
+        });
+
+        using var scope = fixture.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var (hosp, branch, _, _, _, bill) = fixture.SeedHospitalInvoice(db, suffix: "BILL48", amount: billAmount, billingType: "Pharmacy");
+        SeedDistinctHospitalMerchantOnly(db, fixture, hosp.Id, "CF_HOSP_B48", "cfsk_hosp_b48_secret_123");
+
+        var pharmacist = TestCmsFixture.MakeUser(750, "Pharmacist", hosp.Id, branch.Id);
+        var qrCtrl = TestCmsFixture.CreateHospitalPaymentQrsController(scope.ServiceProvider, pharmacist);
+        var payCtrl = TestCmsFixture.CreateHospitalPaymentsController(scope.ServiceProvider, pharmacist);
+        var gateway = scope.ServiceProvider.GetRequiredService<HospitalCashfreeGatewayService>();
+        var allocator = scope.ServiceProvider.GetRequiredService<HospitalPaymentAllocationService>();
+        var recLogger = scope.ServiceProvider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<HospitalPaymentQrsController>>();
+
+        // 1. Create QR for BILL-48 (₹195.09) and close without paying; session remains resumable.
+        var createRes1 = await qrCtrl.Create(new HospitalPaymentQrsController.CreateQrRequest
+        {
+            BillingId = bill.Id,
+            Amount = billAmount,
+            IdempotencyKey = "bill48_qr_1"
+        }, CancellationToken.None);
+        Assert.Equal(200, TestCmsFixture.StatusCodeOf(createRes1));
+        var orderId1 = ReadLocalOrderId(TestCmsFixture.JsonBodyOf(createRes1));
+
+        // Reconcile while customer closed without scanning (NOT_ATTEMPTED / empty): active & resumable.
+        var recActive = await qrCtrl.ReconcileQrOrder(orderId1, gateway, allocator, recLogger, waitForPayment: false, CancellationToken.None);
+        Assert.Equal(200, TestCmsFixture.StatusCodeOf(recActive));
+        var recActiveJson = TestCmsFixture.JsonBodyOf(recActive);
+        Assert.True(recActiveJson.GetProperty("canResumePayment").GetBoolean());
+        Assert.True(recActiveJson.GetProperty("canCancelOrder").GetBoolean());
+        Assert.False(recActiveJson.GetProperty("reservationReleased").GetBoolean());
+
+        // 2. First Cancel hits asynchronous Cashfree TERMINATION_REQUESTED -> returns 202 (never 409 dead-end).
+        var cancel1 = await payCtrl.CancelOrder(orderId1, CancellationToken.None);
+        Assert.Equal(202, TestCmsFixture.StatusCodeOf(cancel1));
+        var cancel1Json = TestCmsFixture.JsonBodyOf(cancel1);
+        Assert.Equal("TerminationRequested", cancel1Json.GetProperty("status").GetString());
+        Assert.Equal("TERMINATION_REQUESTED", cancel1Json.GetProperty("gatewayOrderStatus").GetString());
+        Assert.True(cancel1Json.GetProperty("terminationRequested").GetBoolean());
+        Assert.True(cancel1Json.GetProperty("requiresReconciliation").GetBoolean());
+        Assert.False(cancel1Json.GetProperty("canCancelOrder").GetBoolean());
+        Assert.False(cancel1Json.GetProperty("canRetryPayment").GetBoolean());
+        Assert.False(cancel1Json.GetProperty("reservationReleased").GetBoolean());
+        Assert.Equal(1, patchCallCount);
+
+        // Reservation must remain held while termination is pending.
+        Assert.Equal(0m, TestCmsFixture.JsonBodyOf(await payCtrl.GetBillingOrders(bill.Id, CancellationToken.None))
+            .GetProperty("availableAmount").GetDecimal());
+
+        // 3. Repeat Cancel while TERMINATION_REQUESTED must NOT send a second PATCH or return generic 409.
+        var cancelRepeat = await payCtrl.CancelOrder(orderId1, CancellationToken.None);
+        Assert.Equal(202, TestCmsFixture.StatusCodeOf(cancelRepeat));
+        Assert.Equal("TerminationRequested", TestCmsFixture.JsonBodyOf(cancelRepeat).GetProperty("status").GetString());
+        Assert.Equal(1, patchCallCount);
+
+        // 4. Attempting a fresh QR while TERMINATION_REQUESTED is blocked safely with structured 409.
+        var blockedCreate = await qrCtrl.Create(new HospitalPaymentQrsController.CreateQrRequest
+        {
+            BillingId = bill.Id,
+            Amount = billAmount,
+            IdempotencyKey = "bill48_blocked_during_term"
+        }, CancellationToken.None);
+        Assert.Equal(409, TestCmsFixture.StatusCodeOf(blockedCreate));
+        var blockedJson = TestCmsFixture.JsonBodyOf(blockedCreate);
+        Assert.True(blockedJson.GetProperty("terminationRequested").GetBoolean());
+        Assert.False(blockedJson.GetProperty("canRetryPayment").GetBoolean());
+
+        // 5. Cashfree finishes asynchronous termination -> Reconcile marks Cancelled & releases balance.
+        orderStatusById[orderId1] = "TERMINATED";
+        var recTerminated = await qrCtrl.ReconcileQrOrder(orderId1, gateway, allocator, recLogger, waitForPayment: false, CancellationToken.None);
+        Assert.Equal(200, TestCmsFixture.StatusCodeOf(recTerminated));
+        var recTermJson = TestCmsFixture.JsonBodyOf(recTerminated);
+        Assert.Equal("Cancelled", recTermJson.GetProperty("status").GetString());
+        Assert.True(recTermJson.GetProperty("reservationReleased").GetBoolean());
+        Assert.True(recTermJson.GetProperty("canRetryPayment").GetBoolean());
+        Assert.Equal(billAmount, TestCmsFixture.JsonBodyOf(await payCtrl.GetBillingOrders(bill.Id, CancellationToken.None))
+            .GetProperty("availableAmount").GetDecimal());
+
+        // 6. Repeat Cancel after successful cancellation is idempotent (200 OK).
+        var cancelIdem = await payCtrl.CancelOrder(orderId1, CancellationToken.None);
+        Assert.Equal(200, TestCmsFixture.StatusCodeOf(cancelIdem));
+        Assert.True(TestCmsFixture.JsonBodyOf(cancelIdem).GetProperty("reservationReleased").GetBoolean());
+        Assert.Equal(1, patchCallCount);
+
+        // 7. Create fresh QR order with a new idempotency key and pay ₹195.09.
+        var createRes2 = await qrCtrl.Create(new HospitalPaymentQrsController.CreateQrRequest
+        {
+            BillingId = bill.Id,
+            Amount = billAmount,
+            IdempotencyKey = "bill48_qr_fresh_2"
+        }, CancellationToken.None);
+        Assert.Equal(200, TestCmsFixture.StatusCodeOf(createRes2));
+        var json2 = TestCmsFixture.JsonBodyOf(createRes2);
+        var orderId2 = ReadLocalOrderId(json2);
+        Assert.NotEqual(orderId1, orderId2);
+        Assert.False(json2.GetProperty("reused").GetBoolean());
+
+        paymentStatusByOrderId[orderId2] = "SUCCESS";
+        orderStatusById[orderId2] = "PAID";
+
+        var recPaid = await qrCtrl.ReconcileQrOrder(orderId2, gateway, allocator, recLogger, waitForPayment: true, CancellationToken.None);
+        Assert.Equal(200, TestCmsFixture.StatusCodeOf(recPaid));
+        Assert.True(TestCmsFixture.JsonBodyOf(recPaid).GetProperty("paymentConfirmed").GetBoolean());
+        Assert.Equal("Paid", (await db.Billings.AsNoTracking().SingleAsync(b => b.Id == bill.Id)).Status);
+        Assert.Equal(2, await db.HospitalPaymentOrders.AsNoTracking().CountAsync(o => o.BillingId == bill.Id));
+        Assert.Equal("Cancelled", (await db.HospitalPaymentOrders.AsNoTracking().SingleAsync(o => o.LocalOrderId == orderId1)).Status);
+        Assert.Equal("Captured", (await db.HospitalPaymentOrders.AsNoTracking().SingleAsync(o => o.LocalOrderId == orderId2)).Status);
+    }
+
+    [Theory]
+    [InlineData("ACTIVE", "INCOMPLETE")]
+    [InlineData("ACTIVE", "PENDING")]
+    [InlineData("ACTIVE", "FLAGGED")]
+    [InlineData("ACTIVE", "MYSTERY_ATTEMPT_STATE")]
+    [InlineData("TERMINATED", "INCOMPLETE")]
+    [InlineData("EXPIRED", "PENDING")]
+    [InlineData("MYSTERY_ORDER_STATE", null)]
+    public async Task HospitalQrGeneration_IncompletePendingOrUnknownStatuses_RetainReservationAndBlockCancelAndRetry(
+        string remoteOrderStatus,
+        string? remotePaymentStatus)
+    {
+        var patchCalls = 0;
+
+        using var fixture = new TestCmsFixture("Live", httpResponder: req =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if (req.Method == HttpMethod.Post && path.EndsWith("/orders", StringComparison.OrdinalIgnoreCase))
+            {
+                var orderId = JsonDocument.Parse(req.Content!.ReadAsStringAsync().GetAwaiter().GetResult()).RootElement.GetProperty("order_id").GetString()!;
+                return StubHttpMessageHandler.Json(new
+                {
+                    cf_order_id = $"cf_{orderId}",
+                    order_id = orderId,
+                    order_amount = 90m,
+                    order_currency = "INR",
+                    order_status = "ACTIVE",
+                    order_expiry_time = DateTimeOffset.UtcNow.AddMinutes(30).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"),
+                    payment_session_id = $"session_blk_{orderId}"
+                });
+            }
+            if (req.Method == HttpMethod.Patch)
+            {
+                Interlocked.Increment(ref patchCalls);
+                return StubHttpMessageHandler.Json(new { }, System.Net.HttpStatusCode.Conflict);
+            }
+            if (req.Method == HttpMethod.Get && path.EndsWith("/payments", StringComparison.OrdinalIgnoreCase))
+            {
+                if (string.IsNullOrWhiteSpace(remotePaymentStatus))
+                    return StubHttpMessageHandler.Json(Array.Empty<object>());
+                var orderId = path.Split('/', StringSplitOptions.RemoveEmptyEntries)[^2];
+                return StubHttpMessageHandler.Json(new[]
+                {
+                    new
+                    {
+                        cf_payment_id = $"cf_blk_{orderId}",
+                        order_id = orderId,
+                        payment_amount = 90m,
+                        payment_currency = "INR",
+                        payment_status = remotePaymentStatus
+                    }
+                });
+            }
+            if (req.Method == HttpMethod.Get && path.Contains("/orders/", StringComparison.OrdinalIgnoreCase))
+            {
+                var orderId = path.Split('/', StringSplitOptions.RemoveEmptyEntries)[^1];
+                return StubHttpMessageHandler.Json(new
+                {
+                    cf_order_id = $"cf_{orderId}",
+                    order_id = orderId,
+                    order_amount = 90m,
+                    order_currency = "INR",
+                    order_status = remoteOrderStatus,
+                    order_expiry_time = DateTimeOffset.UtcNow.AddMinutes(30).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"),
+                    payment_session_id = $"session_blk_{orderId}"
+                });
+            }
+            return StubHttpMessageHandler.Json(new { }, System.Net.HttpStatusCode.NotFound);
+        });
+
+        using var scope = fixture.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var (hosp, branch, _, _, _, bill) = fixture.SeedHospitalInvoice(db, suffix: "UNK", amount: 90m, billingType: "Lab");
+        SeedDistinctHospitalMerchantOnly(db, fixture, hosp.Id, "CF_HOSP_UNK", "cfsk_hosp_unk_secret_123");
+
+        var user = TestCmsFixture.MakeUser(760, "Receptionist", hosp.Id, branch.Id);
+        var qrCtrl = TestCmsFixture.CreateHospitalPaymentQrsController(scope.ServiceProvider, user);
+        var payCtrl = TestCmsFixture.CreateHospitalPaymentsController(scope.ServiceProvider, user);
+
+        var createRes = await qrCtrl.Create(new HospitalPaymentQrsController.CreateQrRequest
+        {
+            BillingId = bill.Id,
+            Amount = 90m,
+            IdempotencyKey = $"unk_{remoteOrderStatus}_{remotePaymentStatus ?? "none"}"
+        }, CancellationToken.None);
+        Assert.Equal(200, TestCmsFixture.StatusCodeOf(createRes));
+        var localOrderId = ReadLocalOrderId(TestCmsFixture.JsonBodyOf(createRes));
+
+        // Cancel must block with 409, retain reservation, and never send PATCH.
+        var cancelRes = await payCtrl.CancelOrder(localOrderId, CancellationToken.None);
+        Assert.Equal(409, TestCmsFixture.StatusCodeOf(cancelRes));
+        var cancelJson = TestCmsFixture.JsonBodyOf(cancelRes);
+        Assert.True(cancelJson.GetProperty("requiresReconciliation").GetBoolean());
+        Assert.False(cancelJson.GetProperty("reservationReleased").GetBoolean());
+        Assert.False(cancelJson.GetProperty("canCancelOrder").GetBoolean());
+        Assert.False(cancelJson.GetProperty("canRetryPayment").GetBoolean());
+        Assert.Equal(0, patchCalls);
+        Assert.NotEqual("Cancelled", (await db.HospitalPaymentOrders.AsNoTracking().SingleAsync(o => o.LocalOrderId == localOrderId)).Status);
+
+        // Fresh QR creation is also blocked cleanly while uncertain/pending/incomplete exists.
+        var blockedFresh = await qrCtrl.Create(new HospitalPaymentQrsController.CreateQrRequest
+        {
+            BillingId = bill.Id,
+            Amount = 90m,
+            IdempotencyKey = "unk_fresh_blocked_key"
+        }, CancellationToken.None);
+        Assert.Equal(409, TestCmsFixture.StatusCodeOf(blockedFresh));
+        Assert.Equal(1, await db.HospitalPaymentOrders.AsNoTracking().CountAsync(o => o.BillingId == bill.Id));
+    }
+
+    [Fact]
+    public async Task HospitalQrGeneration_ExpiredSessionReplacement_TimeoutPreservation_LateWebhook_MixedPartialCashAndIsolation()
+    {
+        const string hospSecret = "cfsk_hosp_combo_secret_123";
+        var simulateGatewayTimeout = false;
+        var expiredOrderIds = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+        var paidOrders = new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.Ordinal);
+        var amountByOrder = new System.Collections.Concurrent.ConcurrentDictionary<string, decimal>(StringComparer.Ordinal);
+
+        using var fixture = new TestCmsFixture("Live", httpResponder: req =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? "";
+            if (req.Method == HttpMethod.Get && simulateGatewayTimeout)
+                return StubHttpMessageHandler.Json(new { message = "Gateway timeout" }, System.Net.HttpStatusCode.GatewayTimeout);
+
+            if (req.Method == HttpMethod.Post && path.EndsWith("/orders", StringComparison.OrdinalIgnoreCase))
+            {
+                var body = JsonDocument.Parse(req.Content!.ReadAsStringAsync().GetAwaiter().GetResult()).RootElement;
+                var orderId = body.GetProperty("order_id").GetString()!;
+                var amt = body.GetProperty("order_amount").GetDecimal();
+                amountByOrder[orderId] = amt;
+                return StubHttpMessageHandler.Json(new
+                {
+                    cf_order_id = $"cf_{orderId}",
+                    order_id = orderId,
+                    order_amount = amt,
+                    order_currency = "INR",
+                    order_status = "ACTIVE",
+                    order_expiry_time = DateTimeOffset.UtcNow.AddMinutes(30).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"),
+                    payment_session_id = $"session_combo_{orderId}"
+                });
+            }
+            if (req.Method == HttpMethod.Get && path.EndsWith("/payments", StringComparison.OrdinalIgnoreCase))
+            {
+                var orderId = path.Split('/', StringSplitOptions.RemoveEmptyEntries)[^2];
+                if (paidOrders.TryGetValue(orderId, out var payId))
+                {
+                    return StubHttpMessageHandler.Json(new[]
+                    {
+                        new { cf_payment_id = payId, order_id = orderId, payment_amount = amountByOrder[orderId], payment_currency = "INR", payment_status = "SUCCESS" }
+                    });
+                }
+                return StubHttpMessageHandler.Json(Array.Empty<object>());
+            }
+            if (req.Method == HttpMethod.Get && path.Contains("/payments/", StringComparison.OrdinalIgnoreCase))
+            {
+                var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+                var orderId = segments[^3];
+                var payId = paidOrders[orderId];
+                return StubHttpMessageHandler.Json(new
+                {
+                    cf_payment_id = payId,
+                    order_id = orderId,
+                    payment_amount = amountByOrder[orderId],
+                    payment_currency = "INR",
+                    payment_status = "SUCCESS"
+                });
+            }
+            if (req.Method == HttpMethod.Get && path.Contains("/orders/", StringComparison.OrdinalIgnoreCase))
+            {
+                var orderId = path.Split('/', StringSplitOptions.RemoveEmptyEntries)[^1];
+                var status = paidOrders.ContainsKey(orderId) ? "PAID" : expiredOrderIds.ContainsKey(orderId) ? "EXPIRED" : "ACTIVE";
+                return StubHttpMessageHandler.Json(new
+                {
+                    cf_order_id = $"cf_{orderId}",
+                    order_id = orderId,
+                    order_amount = amountByOrder[orderId],
+                    order_currency = "INR",
+                    order_status = status,
+                    order_expiry_time = DateTimeOffset.UtcNow.AddMinutes(30).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"),
+                    payment_session_id = $"session_combo_{orderId}"
+                });
+            }
+            return StubHttpMessageHandler.Json(new { }, System.Net.HttpStatusCode.NotFound);
+        });
+
+        using var scope = fixture.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var (hosp1, branch1, _, _, _, opBill) = fixture.SeedHospitalInvoice(db, suffix: "CMB1", amount: 100m, billingType: "OP");
+        SeedDistinctHospitalMerchantOnly(db, fixture, hosp1.Id, "CF_HOSP_CMB1", hospSecret);
+
+        var otherHospital = new Hospital { Name = "Other Hosp", Phone = "9000000001", Email = "other@pulseleef.com", IsActive = true };
+        var otherBranch = new Branch { Hospital = hosp1, Name = "Branch Two", Phone = "9000000002", IsActive = true };
+        db.Hospitals.Add(otherHospital);
+        db.Branches.Add(otherBranch);
+        await db.SaveChangesAsync();
+
+        var recep1 = TestCmsFixture.MakeUser(770, "Receptionist", hosp1.Id, branch1.Id);
+        var pharmacistSameBranch = TestCmsFixture.MakeUser(771, "Pharmacist", hosp1.Id, branch1.Id);
+        var recepOtherBranch = TestCmsFixture.MakeUser(772, "Receptionist", hosp1.Id, otherBranch.Id);
+        var recepOtherHosp = TestCmsFixture.MakeUser(773, "Receptionist", otherHospital.Id, 999);
+
+        var qrCtrl = TestCmsFixture.CreateHospitalPaymentQrsController(scope.ServiceProvider, recep1);
+        var payCtrl = TestCmsFixture.CreateHospitalPaymentsController(scope.ServiceProvider, recep1);
+        var billCtrl = TestCmsFixture.CreateBillingController(scope.ServiceProvider, recep1);
+
+        // 1. Create QR for full ₹100; force expired state cleanly.
+        var res1 = await qrCtrl.Create(new HospitalPaymentQrsController.CreateQrRequest
+        {
+            BillingId = opBill.Id,
+            Amount = 100m,
+            IdempotencyKey = "combo_exp_1"
+        }, CancellationToken.None);
+        Assert.Equal(200, TestCmsFixture.StatusCodeOf(res1));
+        var oldOrderId = ReadLocalOrderId(TestCmsFixture.JsonBodyOf(res1));
+
+        // 2. Gateway timeout on cancel leaves reservation held (502 + requiresReconciliation).
+        simulateGatewayTimeout = true;
+        var cancelTimeout = await payCtrl.CancelOrder(oldOrderId, CancellationToken.None);
+        Assert.Equal(502, TestCmsFixture.StatusCodeOf(cancelTimeout));
+        Assert.True(TestCmsFixture.JsonBodyOf(cancelTimeout).GetProperty("requiresReconciliation").GetBoolean());
+        Assert.False(TestCmsFixture.JsonBodyOf(cancelTimeout).GetProperty("reservationReleased").GetBoolean());
+        simulateGatewayTimeout = false;
+
+        // 3. Cross-hospital (404/isolated), cross-branch (ForbidResult), and Pharmacist-on-OP-bill (ForbidResult) isolation.
+        Assert.Equal(404, TestCmsFixture.StatusCodeOf(
+            await TestCmsFixture.CreateHospitalPaymentsController(scope.ServiceProvider, recepOtherHosp)
+                .CancelOrder(oldOrderId, CancellationToken.None)));
+        Assert.IsType<Microsoft.AspNetCore.Mvc.ForbidResult>(
+            await TestCmsFixture.CreateHospitalPaymentsController(scope.ServiceProvider, recepOtherBranch)
+                .CancelOrder(oldOrderId, CancellationToken.None));
+        Assert.IsType<Microsoft.AspNetCore.Mvc.ForbidResult>(
+            await TestCmsFixture.CreateHospitalPaymentsController(scope.ServiceProvider, pharmacistSameBranch)
+                .CancelOrder(oldOrderId, CancellationToken.None));
+        Assert.IsType<Microsoft.AspNetCore.Mvc.ForbidResult>(
+            await TestCmsFixture.CreateHospitalPaymentQrsController(scope.ServiceProvider, recepOtherBranch)
+                .ReconcileQrOrder(oldOrderId, scope.ServiceProvider.GetRequiredService<HospitalCashfreeGatewayService>(),
+                    scope.ServiceProvider.GetRequiredService<HospitalPaymentAllocationService>(),
+                    scope.ServiceProvider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<HospitalPaymentQrsController>>(),
+                    waitForPayment: false, CancellationToken.None));
+
+        // 4. Mark old order locally & remotely expired -> new Create with fresh key safely releases old order and issues fresh QR for ₹60.
+        expiredOrderIds[oldOrderId] = true;
+        var dbOld = await db.HospitalPaymentOrders.SingleAsync(o => o.LocalOrderId == oldOrderId);
+        dbOld.ExpiresAt = DateTime.UtcNow.AddMinutes(-5);
+        dbOld.Status = "Expired";
+        await db.SaveChangesAsync();
+
+        var freshPartialQr = await qrCtrl.Create(new HospitalPaymentQrsController.CreateQrRequest
+        {
+            BillingId = opBill.Id,
+            Amount = 60m,
+            IdempotencyKey = "combo_fresh_partial_60"
+        }, CancellationToken.None);
+        Assert.Equal(200, TestCmsFixture.StatusCodeOf(freshPartialQr));
+        var partialOrderId = ReadLocalOrderId(TestCmsFixture.JsonBodyOf(freshPartialQr));
+        Assert.NotEqual(oldOrderId, partialOrderId);
+        Assert.Equal("Cancelled", (await db.HospitalPaymentOrders.AsNoTracking().SingleAsync(o => o.LocalOrderId == oldOrderId)).Status);
+
+        // 5. Partial manual Cash ₹40 works while QR reserves ₹60 (leaving ₹40 unreserved).
+        var cashRes = await billCtrl.UpdatePayment(opBill.Id, new PatientPortalPaymentDto
+        {
+            PaymentMode = "Cash",
+            Amount = 40m,
+            ReferenceNumber = "Counter cash part"
+        });
+        Assert.Equal(200, TestCmsFixture.StatusCodeOf(cashRes));
+        Assert.Equal("PartiallyPaid", (await db.Billings.AsNoTracking().SingleAsync(b => b.Id == opBill.Id)).Status);
+
+        // 6. Late webhook arrives for partialOrderId while order is in TerminationRequested (race!).
+        var dbPartial = await db.HospitalPaymentOrders.SingleAsync(o => o.LocalOrderId == partialOrderId);
+        dbPartial.Status = "TerminationRequested";
+        await db.SaveChangesAsync();
+
+        paidOrders[partialOrderId] = "cf_late_wh_pay_60";
+        var ts = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var rawWebhook = JsonSerializer.Serialize(new
+        {
+            type = "PAYMENT_SUCCESS_WEBHOOK",
+            data = new
+            {
+                order = new { order_id = partialOrderId, order_amount = 60m, order_currency = "INR" },
+                payment = new { cf_payment_id = "cf_late_wh_pay_60", payment_status = "SUCCESS", payment_amount = 60m, payment_currency = "INR" }
+            }
+        });
+        var sig = TestCmsFixture.SignWebhook(hospSecret, rawWebhook, ts);
+
+        var webhookCtrl = TestCmsFixture.CreateHospitalPaymentsController(scope.ServiceProvider);
+        webhookCtrl.ControllerContext = new Microsoft.AspNetCore.Mvc.ControllerContext
+        {
+            HttpContext = TestCmsFixture.BuildWebhookHttpContext(rawWebhook, sig, ts.ToString())
+        };
+        var linkSvc = scope.ServiceProvider.GetRequiredService<HospitalPaymentLinkService>();
+        var whSvc = scope.ServiceProvider.GetRequiredService<HospitalPaymentWebhookService>();
+
+        var whRes = await webhookCtrl.Webhook("Live", linkSvc, whSvc, CancellationToken.None);
+        Assert.Equal(200, TestCmsFixture.StatusCodeOf(whRes));
+        Assert.Equal("Paid", (await db.Billings.AsNoTracking().SingleAsync(b => b.Id == opBill.Id)).Status);
+        Assert.Equal("Captured", (await db.HospitalPaymentOrders.AsNoTracking().SingleAsync(o => o.LocalOrderId == partialOrderId)).Status);
+
+        // Calling CancelOrder on now-PAID order must never cancel it.
+        var cancelPaidRes = await payCtrl.CancelOrder(partialOrderId, CancellationToken.None);
+        Assert.Equal(409, TestCmsFixture.StatusCodeOf(cancelPaidRes));
+        Assert.True(TestCmsFixture.JsonBodyOf(cancelPaidRes).GetProperty("paymentConfirmed").GetBoolean());
+    }
 }

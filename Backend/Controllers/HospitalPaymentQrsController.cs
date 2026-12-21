@@ -567,6 +567,15 @@ public sealed class HospitalPaymentQrsController : ControllerBase
             ? "ReviewRequired"
             : order.Status;
 
+        var isTerminationPending = displayStatus == "TerminationRequested";
+        var isCancelled = displayStatus == "Cancelled";
+        var envAllowed = PaymentModePolicy.IsFinancialEnvironmentAllowed(null, _db, order.Mode);
+        var canResumePayment = !paymentConfirmed && displayStatus == "Pending" &&
+            !isExpired && !string.IsNullOrWhiteSpace(order.PaymentSessionId) && envAllowed;
+        var canCancelOrder = !paymentConfirmed && !isCancelled && !isTerminationPending && !requiresReview &&
+            displayStatus is "Creating" or "Pending" or "QrInitiating" or "QrIssued" or "Expired" or "Failed";
+        var canVerify = !paymentConfirmed && !isCancelled;
+
         // =================================================
         // RETURN LOCAL PAYMENT STATUS
         // =================================================
@@ -596,9 +605,16 @@ public sealed class HospitalPaymentQrsController : ControllerBase
             isExpired,
             orderExpiresAtUtc = order.ExpiresAt,
             qrExpiryKnown = false,
-            canRequestReplacementQr = false,
-            reservationReleaseConfirmed = false,
-            recoveryRequired = !paymentConfirmed && (isExpired || requiresReview),
+            canRequestReplacementQr = isCancelled,
+            reservationReleased = isCancelled,
+            reservationReleaseConfirmed = isCancelled,
+            recoveryRequired = !paymentConfirmed && !isCancelled && (isExpired || requiresReview || isTerminationPending),
+            terminationRequested = isTerminationPending,
+            requiresReconciliation = requiresReview || isTerminationPending,
+            canCancelOrder,
+            canVerify,
+            canResumePayment,
+            canRetryPayment = isCancelled,
 
             paymentConfirmed,
 
@@ -613,26 +629,21 @@ public sealed class HospitalPaymentQrsController : ControllerBase
 
             message = paymentConfirmed
                 ? "Payment verified and allocated."
-
-                : requiresReview
-                    ? "Payment requires reconciliation."
-
-                    : isExpired
-                        ? "Local expiry reached. Check gateway " +
-                          "status before requesting another QR."
-
-                        : "Awaiting verified payment confirmation."
+                : isCancelled
+                    ? "Order cancelled and reservation released."
+                    : isTerminationPending
+                        ? "Waiting for Cashfree cancellation confirmation."
+                        : requiresReview
+                            ? "Payment requires reconciliation."
+                            : isExpired
+                                ? "Local expiry reached. Check gateway " +
+                                  "status before requesting another QR."
+                                : "Awaiting verified payment confirmation."
         });
     }
 
     private static bool ValidGatewayId(string? id) =>
         !string.IsNullOrWhiteSpace(id) && id.Length <= 150 && id == id.Trim();
-
-    private static string? ReadGatewayText(JsonElement item, string name) =>
-        item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value)
-            ? value.ValueKind == JsonValueKind.String ? value.GetString() :
-              value.ValueKind == JsonValueKind.Number ? value.GetRawText() : null
-            : null;
 
     // Recovery is explicit, never a side effect of GET or local expiry.
     // Expired orders can still have a successful payment. Never release a
@@ -661,210 +672,60 @@ public sealed class HospitalPaymentQrsController : ControllerBase
         if (order.CashfreeCredentialId is null or <= 0 || !ValidGatewayId(order.GatewayOrderId) ||
             order.Mode is not ("Test" or "Live") || order.Currency != "INR" ||
             order.Amount <= 0m || decimal.Round(order.Amount, 2) != order.Amount)
-            return Conflict(new { status = "ReviewRequired", message = "Invalid original Cashfree order mapping." });
+        {
+            return Conflict(new
+            {
+                localOrderId,
+                status = "ReviewRequired",
+                requiresReconciliation = true,
+                canCancelOrder = false,
+                canVerify = false,
+                canResumePayment = false,
+                canRetryPayment = false,
+                reservationReleased = false,
+                paymentConfirmed = false,
+                message = "Invalid original Cashfree order mapping."
+            });
+        }
         if (await _db.HospitalPaymentLinks.AsNoTracking().AnyAsync(x => x.HospitalPaymentOrderId == order.Id, ct))
-            return Conflict(new { status = "ReviewRequired", message = "Use payment link reconciliation." });
-        if (order.Status == "Captured") return await GetOrderStatus(localOrderId, ct);
-        if (order.Status is not ("Creating" or "Pending" or "QrInitiating" or "QrIssued" or "Expired" or "Failed"))
-            return Conflict(new { status = "ReviewRequired", message = "Order state is not eligible for QR recovery." });
-
-        try
         {
-            JsonElement remoteOrder;
-            try
+            return Conflict(new
             {
-                remoteOrder = await gateway.FetchOrderAsync(HospitalId, order.Mode,
-                    order.GatewayOrderId!, order.CashfreeCredentialId.Value, ct);
-            }
-            catch (HospitalCashfreeGatewayService.CashfreeGatewayException cfEx) when (
-                cfEx.HttpStatusCode == 404 &&
-                order.Status is "Creating" or "Failed" &&
-                string.IsNullOrWhiteSpace(order.GatewayPaymentId))
-            {
-                if (order.Status == "Creating")
-                {
-                    await _db.HospitalPaymentOrders
-                        .Where(x => x.Id == order.Id && x.HospitalId == HospitalId &&
-                            x.Status == "Creating" && x.GatewayPaymentId == null)
-                        .ExecuteUpdateAsync(setters => setters
-                            .SetProperty(x => x.Status, "Failed"), ct);
-                }
-
-                return Ok(new
-                {
-                    order.LocalOrderId,
-                    order.BillingId,
-                    status = "Failed",
-                    gatewayOrderStatus = "NOT_FOUND",
-                    gatewayPaymentStatus = (string?)null,
-                    qrAttemptExpired = true,
-                    awaitingPayment = false,
-                    paymentConfirmed = false,
-                    reservationReleaseConfirmed = false,
-                    billingStatus = bill.Status,
-                    canCancelOrder = true,
-                    message = "Cashfree did not create this payment order. Cancel this unpaid request to release the balance or try generating a new QR."
-                });
-            }
-
-            var remoteOrderStatus = ReadGatewayText(remoteOrder, "order_status");
-            var effectiveStatus = order.Status;
-
-            if (effectiveStatus == "Creating" &&
-                remoteOrderStatus is "ACTIVE" or "PAID")
-            {
-                var recoveredSessionId = ReadGatewayText(remoteOrder, "payment_session_id");
-                var recoveredCfOrderId = ReadGatewayText(remoteOrder, "cf_order_id");
-                DateTime? recoveredExpiresAt = null;
-                if (remoteOrder.TryGetProperty("order_expiry_time", out var expEl) &&
-                    expEl.ValueKind == JsonValueKind.String &&
-                    DateTimeOffset.TryParse(expEl.GetString(),
-                        System.Globalization.CultureInfo.InvariantCulture,
-                        System.Globalization.DateTimeStyles.AssumeUniversal, out var parsedExp))
-                {
-                    recoveredExpiresAt = parsedExp.UtcDateTime;
-                }
-
-                await _db.HospitalPaymentOrders
-                    .Where(x => x.Id == order.Id && x.HospitalId == HospitalId && x.Status == "Creating")
-                    .ExecuteUpdateAsync(setters => setters
-                        .SetProperty(x => x.PaymentSessionId, recoveredSessionId ?? order.PaymentSessionId)
-                        .SetProperty(x => x.CfOrderId, recoveredCfOrderId ?? order.CfOrderId)
-                        .SetProperty(x => x.ExpiresAt, recoveredExpiresAt ?? order.ExpiresAt)
-                        .SetProperty(x => x.Status, "Pending"), ct);
-                effectiveStatus = "Pending";
-            }
-
-            var attempts = await gateway.FetchOrderPaymentsAsync(HospitalId, order.Mode,
-                order.GatewayOrderId!, order.CashfreeCredentialId.Value, ct);
-            if (attempts.ValueKind != JsonValueKind.Array)
-                return StatusCode(502, new { status = "ReviewRequired", message = "Invalid gateway response." });
-            var attemptList = attempts.EnumerateArray().ToList();
-            var successful = attemptList
-                .Where(x => ReadGatewayText(x, "payment_status") == "SUCCESS").Take(2).ToList();
-            if (successful.Count == 0)
-            {
-                var currentAttempt = !string.IsNullOrWhiteSpace(order.GatewayPaymentId)
-                    ? attemptList.FirstOrDefault(x =>
-                        ReadGatewayText(x, "cf_payment_id") == order.GatewayPaymentId)
-                    : attemptList.LastOrDefault();
-                var attemptStatus = currentAttempt.ValueKind == JsonValueKind.Object
-                    ? ReadGatewayText(currentAttempt, "payment_status")
-                    : null;
-                var hasPendingAttempt = attemptList.Any(x =>
-                    ReadGatewayText(x, "payment_status") is "PENDING" or "FLAGGED");
-                var isRemoteExpired = string.Equals(remoteOrderStatus, "EXPIRED", StringComparison.OrdinalIgnoreCase);
-                var isRemoteTerminated = string.Equals(remoteOrderStatus, "TERMINATED", StringComparison.OrdinalIgnoreCase);
-                var isTerminalAttempt = !string.IsNullOrWhiteSpace(attemptStatus) &&
-                    attemptStatus is "FAILED" or "USER_DROPPED" or "CANCELLED" or "VOID";
-                var neverIssuedQr = effectiveStatus == "QrInitiating" &&
-                    string.IsNullOrWhiteSpace(order.GatewayPaymentId) &&
-                    attemptList.Count == 0;
-                var qrAttemptExpired = !hasPendingAttempt &&
-                    (isRemoteExpired || isRemoteTerminated || isTerminalAttempt || neverIssuedQr);
-
-                if (!hasPendingAttempt)
-                {
-                    string? updatedLocalStatus = null;
-                    if (isRemoteExpired && effectiveStatus is "Creating" or "Pending" or "QrInitiating" or "QrIssued")
-                        updatedLocalStatus = "Expired";
-                    else if ((isRemoteTerminated || isTerminalAttempt || neverIssuedQr) &&
-                             effectiveStatus is "Creating" or "QrInitiating" or "QrIssued" or "Pending")
-                        updatedLocalStatus = "Failed";
-
-                    if (!string.IsNullOrWhiteSpace(updatedLocalStatus) && updatedLocalStatus != effectiveStatus)
-                    {
-                        await _db.HospitalPaymentOrders
-                            .Where(x => x.Id == order.Id && x.HospitalId == HospitalId &&
-                                x.Status == effectiveStatus && x.GatewayPaymentId == order.GatewayPaymentId)
-                            .ExecuteUpdateAsync(setters => setters
-                                .SetProperty(x => x.Status, updatedLocalStatus), ct);
-                        effectiveStatus = updatedLocalStatus;
-                    }
-                }
-
-                var statusMessage = hasPendingAttempt
-                    ? "Cashfree payment is pending confirmation. Check payment status again shortly."
-                    : neverIssuedQr
-                        ? "The previous UPI QR session was not completed at Cashfree. Generate a new QR or cancel this unpaid request."
-                        : qrAttemptExpired
-                            ? "The UPI QR attempt expired or was not completed. Generate a new QR or cancel this unpaid request."
-                            : waitForPayment
-                                ? "Awaiting completed payment from Cashfree."
-                                : "No completed payment verified yet. Generate a new QR or cancel the unpaid request to release the balance.";
-
-                return Ok(new
-                {
-                    order.LocalOrderId,
-                    order.BillingId,
-                    status = effectiveStatus,
-                    gatewayOrderStatus = remoteOrderStatus,
-                    gatewayPaymentStatus = attemptStatus,
-                    qrAttemptExpired,
-                    awaitingPayment = !qrAttemptExpired,
-                    paymentConfirmed = false,
-                    reservationReleaseConfirmed = false,
-                    billingStatus = bill.Status,
-                    canCancelOrder = !hasPendingAttempt,
-                    message = statusMessage
-                });
-            }
-            if (successful.Count != 1)
-                return Conflict(new { status = "ReviewRequired", message = "Multiple successful payment attempts." });
-            var payment = successful[0];
-            var paymentId = ReadGatewayText(payment, "cf_payment_id");
-            if (!ValidGatewayId(paymentId) || ReadGatewayText(payment, "order_id") != order.GatewayOrderId ||
-                (!string.IsNullOrEmpty(order.GatewayPaymentId) && order.GatewayPaymentId != paymentId) ||
-                ReadGatewayText(payment, "payment_currency") != "INR" ||
-                !payment.TryGetProperty("payment_amount", out var amount) || amount.ValueKind != JsonValueKind.Number ||
-                !amount.TryGetDecimal(out var paid) || paid != order.Amount)
-                return Conflict(new { status = "ReviewRequired", message = "Gateway payment identity or amount mismatch." });
-
-            // The allocator independently verifies the gateway and owns ledger writes.
-            await allocator.AllocateOrderAsync(HospitalId, order.Id, paymentId!, ct);
-            _db.ChangeTracker.Clear();
-            var current = await _db.HospitalPaymentOrders.AsNoTracking().SingleOrDefaultAsync(
-                x => x.Id == order.Id && x.HospitalId == HospitalId, ct);
-            if (current == null || current.Status != "Captured" || current.GatewayPaymentId != paymentId ||
-                current.GatewayOrderId != order.GatewayOrderId || current.CashfreeCredentialId != order.CashfreeCredentialId ||
-                current.Amount != order.Amount || current.Mode != order.Mode || current.BillingId != order.BillingId ||
-                current.BranchId != order.BranchId || current.PatientId != order.PatientId)
-                return Conflict(new { status = "ReviewRequired", paymentConfirmed = false, message = "Allocation could not be confirmed." });
+                localOrderId,
+                status = "ReviewRequired",
+                requiresReconciliation = true,
+                canCancelOrder = false,
+                canVerify = false,
+                canResumePayment = false,
+                canRetryPayment = false,
+                reservationReleased = false,
+                paymentConfirmed = false,
+                message = "Use payment link reconciliation."
+            });
+        }
+        if (order.Status is "Captured" or "Cancelled")
             return await GetOrderStatus(localOrderId, ct);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (HospitalCashfreeGatewayService.CashfreeGatewayException cfEx)
+        if (order.Status is not ("Creating" or "Pending" or "QrInitiating" or "QrIssued" or "Expired" or "Failed" or "TerminationRequested"))
         {
-            _db.ChangeTracker.Clear();
-            logger.LogWarning(
-                "QR recovery Cashfree error. HospitalId={HospitalId}, OrderId={OrderId}, HttpStatus={HttpStatus}, GatewayCode={GatewayCode}, GatewayMessage={GatewayMessage}, RequestId={RequestId}",
-                HospitalId, order.Id, cfEx.HttpStatusCode, cfEx.GatewayCode, cfEx.GatewayMessage, cfEx.GatewayRequestId);
-            return StatusCode(cfEx.IsClientRejection ? 422 : 502, new
+            return Conflict(new
             {
+                localOrderId,
                 status = "ReviewRequired",
+                requiresReconciliation = true,
+                canCancelOrder = false,
+                canVerify = false,
+                canResumePayment = false,
+                canRetryPayment = false,
+                reservationReleased = false,
                 paymentConfirmed = false,
-                order.LocalOrderId,
-                gatewayHttpStatus = cfEx.HttpStatusCode,
-                gatewayErrorCode = cfEx.GatewayCode,
-                gatewayRequestId = cfEx.GatewayRequestId,
-                message = !string.IsNullOrWhiteSpace(cfEx.GatewayMessage)
-                    ? $"Cashfree recovery check failed ({cfEx.GatewayCode ?? $"HTTP {cfEx.HttpStatusCode}"}): {cfEx.GatewayMessage}"
-                    : "Recovery outcome unavailable. Check the existing order before retrying."
+                message = "Order state is not eligible for recovery."
             });
         }
-        catch (Exception ex)
-        {
-            _db.ChangeTracker.Clear();
-            logger.LogWarning("QR recovery failed. HospitalId={HospitalId}, OrderId={OrderId}, ErrorType={ErrorType}",
-                HospitalId, order.Id, ex.GetType().Name);
-            return StatusCode(502, new
-            {
-                status = "ReviewRequired",
-                paymentConfirmed = false,
-                order.LocalOrderId,
-                message = "Recovery outcome unavailable. Check the existing order before retrying."
-            });
-        }
+
+        _ = gateway;
+        _ = allocator;
+        _ = logger;
+        return await _orders.ReconcileOrderAsync(HospitalId, bill, order, isQr: true, waitForPayment, ct);
     }
 
     // =====================================================

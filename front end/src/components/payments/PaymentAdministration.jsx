@@ -703,15 +703,17 @@ function HospitalPaymentTools({ canEdit }) {
                 } catch (failure) {
                   if (failure?.status === 409 && failure?.payload?.status === 'AwaitingPayment') {
                     await loadBillOverview(billOverview.billingId, { silent: true });
-                    return { message: 'No completed payment found at Cashfree yet. Cancel the unpaid order to release its reserved balance.' };
+                    return failure?.payload?.message
+                      ? failure.payload
+                      : { message: 'No completed payment found at Cashfree yet. Cancel the unpaid order to release its reserved balance.' };
                   }
                   throw failure;
                 }
               })}>Check Cashfree status</button>}
-              {item.canCancel && <button type="button" disabled={!canEdit || request.busy} onClick={() => request.run(async () => {
+              {(item.canCancel ?? item.canCancelOrder) && <button type="button" disabled={!canEdit || request.busy} onClick={() => request.run(async () => {
                 if (!window.confirm('Cancel this unpaid payment order and release its reserved invoice balance?')) throw new Error('Order cancellation aborted.');
                 const res = await api.cancelHospitalPaymentOrder(item.localOrderId);
-                keys.current = {};
+                if (unwrapPaymentData(res)?.reservationReleased) keys.current = {};
                 await loadBillOverview(billOverview.billingId, { silent: true });
                 return res;
               })}>Cancel unpaid order</button>}

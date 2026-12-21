@@ -484,6 +484,42 @@ export const fetchHospitalPaymentGatewayStatus = () => paymentApi('GET hospital-
 export const fetchHospitalPaymentOrder = (localOrderId) => paymentApi('GET hospital-payments/orders/{localOrderId}', { params: { localOrderId } });
 export const fetchHospitalBillingOrders = (billingId) => paymentApi('GET hospital-payments/bills/{billingId}/orders', { params: { billingId } });
 export const cancelHospitalPaymentOrder = (localOrderId) => paymentApi('POST hospital-payments/orders/{localOrderId}/cancel', { params: { localOrderId } });
+export const readHospitalRecoveryState = (value) => {
+  const payload = unwrapPaymentData(value);
+  if (!payload || typeof payload !== 'object') return null;
+  const status = String(payload.status || '').trim();
+  const gatewayOrderStatus = String(payload.gatewayOrderStatus || '').trim().toUpperCase();
+  const terminationRequested = Boolean(
+    payload.terminationRequested ||
+    payload.isTerminationPending ||
+    status === 'TerminationRequested' ||
+    gatewayOrderStatus === 'TERMINATION_REQUESTED'
+  );
+  return {
+    localOrderId: String(payload.localOrderId ?? payload.LocalOrderId ?? '').trim(),
+    status,
+    gatewayOrderStatus,
+    gatewayPaymentStatus: payload.gatewayPaymentStatus ? String(payload.gatewayPaymentStatus) : null,
+    paymentSessionId: payload.paymentSessionId ?? null,
+    terminationRequested,
+    requiresReconciliation: Boolean(payload.requiresReconciliation || terminationRequested),
+    canCancelOrder: typeof payload.canCancelOrder === 'boolean'
+      ? payload.canCancelOrder
+      : typeof payload.canCancel === 'boolean'
+        ? payload.canCancel
+        : !terminationRequested && status !== 'Captured' && status !== 'Cancelled',
+    canVerify: typeof payload.canVerify === 'boolean'
+      ? payload.canVerify
+      : status !== 'Captured' && status !== 'Cancelled',
+    canResumePayment: Boolean(
+      payload.canResumePayment ?? (payload.canResumeQr || payload.canResumeCheckout)
+    ),
+    canRetryPayment: Boolean(payload.canRetryPayment || payload.reservationReleased || status === 'Cancelled'),
+    reservationReleased: Boolean(payload.reservationReleased || payload.reservationReleaseConfirmed || status === 'Cancelled'),
+    paymentConfirmed: Boolean(payload.paymentConfirmed),
+    message: typeof payload.message === 'string' ? payload.message : '',
+  };
+};
 export const desktopQrClientContext = (nav = typeof navigator !== 'undefined' ? navigator : {}) => {
   const ua = String(nav?.userAgent || '');
   const platform = String(nav?.platform || nav?.userAgentData?.platform || ua);

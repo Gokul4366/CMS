@@ -290,7 +290,7 @@ describe("Hospital Billing Cashfree Elements SDK upiQr & Manual Cash Checkout", 
     );
     await screen.findByText(/Waiting for UPI scan/i);
 
-    const cancelBtn = screen.getByRole("button", { name: /Cancel unpaid request/i });
+    const cancelBtn = screen.getByRole("button", { name: /Cancel Existing Payment/i });
     await waitFor(() => expect(cancelBtn).toBeEnabled());
     fireEvent.click(cancelBtn);
     await waitFor(() =>
@@ -298,7 +298,7 @@ describe("Hospital Billing Cashfree Elements SDK upiQr & Manual Cash Checkout", 
     );
   });
 
-  it("resumes an existing Pending UPI QR order cleanly via Show UPI QR button without creating a duplicate order", async () => {
+  it("resumes an existing Pending UPI QR order cleanly via Resume Payment button without creating a duplicate order", async () => {
     const sdk = createMockCashfreeElementsSdk();
     window.Cashfree = sdk.factory;
 
@@ -331,7 +331,8 @@ describe("Hospital Billing Cashfree Elements SDK upiQr & Manual Cash Checkout", 
           status: "Pending",
           paymentSessionId: "session_resume_44",
           canResumeQr: true,
-          canCheckStatus: true,
+          canResumePayment: true,
+          canVerify: true,
           canCancel: true,
         },
       ],
@@ -348,8 +349,8 @@ describe("Hospital Billing Cashfree Elements SDK upiQr & Manual Cash Checkout", 
       />
     );
 
-    const showQrBtn = await screen.findByRole("button", { name: /Show UPI QR/i });
-    fireEvent.click(showQrBtn);
+    const resumeBtn = await screen.findByRole("button", { name: /Resume Payment/i });
+    fireEvent.click(resumeBtn);
 
     const mountBox = await screen.findByTestId("cashfree-upi-qr-mount");
     await waitFor(() => expect(sdk.component.mount).toHaveBeenCalledWith(mountBox));
@@ -361,6 +362,255 @@ describe("Hospital Billing Cashfree Elements SDK upiQr & Manual Cash Checkout", 
       })
     );
     expect(paymentApi.createHospitalQr).not.toHaveBeenCalled();
+  });
+
+  it("handles BILL-48 Pharmacy TERMINATION_REQUESTED with Waiting for Cashfree cancellation confirmation and bounded backoff polling without repeated cancels", async () => {
+    const sdk = createMockCashfreeElementsSdk();
+    window.Cashfree = sdk.factory;
+
+    const bill48 = {
+      id: 48,
+      invoiceNumber: "BILL-48",
+      billingType: "Pharmacy",
+      patientName: "Pharmacy Customer",
+      totalAmount: 195.09,
+      paidAmount: 0,
+      balanceDue: 195.09,
+      status: "Pending",
+    };
+
+    let currentBill = { ...bill48 };
+    let currentOrders = [
+      {
+        localOrderId: "266c6683444b4db58cb1c14d90849082",
+        gatewayOrderId: "266c6683444b4db58cb1c14d90849082",
+        amount: 195.09,
+        currency: "INR",
+        mode: "Live",
+        status: "Pending",
+        isQrOrder: true,
+        canResumeQr: true,
+        canResumePayment: true,
+        paymentSessionId: "session_bill48_1",
+        canVerify: true,
+        canCancel: true,
+        canCancelOrder: true,
+      },
+    ];
+    let currentAvailable = 0;
+    let currentReserved = 195.09;
+
+    paymentApi.fetchInvoiceForCheckout.mockImplementation(async () => ({ ...currentBill }));
+    paymentApi.fetchHospitalBillingOrders.mockImplementation(async () => ({
+      billingId: 48,
+      totalAmount: 195.09,
+      paidAmount: currentBill.paidAmount,
+      outstandingAmount: currentBill.balanceDue,
+      reservedAmount: currentReserved,
+      reservedPaymentLinkAmount: 0,
+      availableAmount: currentAvailable,
+      orders: currentOrders,
+      paymentLinks: [],
+    }));
+
+    paymentApi.cancelHospitalPaymentOrder.mockImplementation(async () => {
+      currentOrders = [
+        {
+          ...currentOrders[0],
+          status: "TerminationRequested",
+          terminationRequested: true,
+          canCancel: false,
+          canCancelOrder: false,
+          canResumeQr: false,
+          canResumePayment: false,
+          canVerify: true,
+        },
+      ];
+      return {
+        localOrderId: "266c6683444b4db58cb1c14d90849082",
+        status: "TerminationRequested",
+        gatewayOrderStatus: "TERMINATION_REQUESTED",
+        terminationRequested: true,
+        requiresReconciliation: true,
+        canCancelOrder: false,
+        canVerify: true,
+        canResumePayment: false,
+        canRetryPayment: false,
+        reservationReleased: false,
+        paymentConfirmed: false,
+        message: "Waiting for Cashfree cancellation confirmation.",
+      };
+    });
+
+    let pollAttempt = 0;
+    paymentApi.reconcileHospitalQrOrder.mockImplementation(async (localOrderId) => {
+      if (localOrderId === "266c6683444b4db58cb1c14d90849082") {
+        pollAttempt += 1;
+        if (pollAttempt === 1) {
+          return {
+            localOrderId,
+            status: "TerminationRequested",
+            gatewayOrderStatus: "TERMINATION_REQUESTED",
+            terminationRequested: true,
+            requiresReconciliation: true,
+            canCancelOrder: false,
+            canVerify: true,
+            canResumePayment: false,
+            canRetryPayment: false,
+            reservationReleased: false,
+            paymentConfirmed: false,
+            message: "Waiting for Cashfree cancellation confirmation.",
+          };
+        }
+        currentOrders = [];
+        currentAvailable = 195.09;
+        currentReserved = 0;
+        return {
+          localOrderId,
+          status: "Cancelled",
+          gatewayOrderStatus: "TERMINATED",
+          terminationRequested: false,
+          requiresReconciliation: false,
+          canCancelOrder: false,
+          canVerify: false,
+          canResumePayment: false,
+          canRetryPayment: true,
+          reservationReleased: true,
+          paymentConfirmed: false,
+          message: "Previous payment order is terminated on Cashfree and its reservation has been released.",
+        };
+      }
+      currentBill = { ...bill48, paidAmount: 195.09, balanceDue: 0, status: "Paid" };
+      return {
+        localOrderId,
+        billingId: 48,
+        status: "Captured",
+        paymentConfirmed: true,
+      };
+    });
+
+    paymentApi.createHospitalQr.mockResolvedValue({
+      localOrderId: "ord_bill48_fresh_2",
+      gatewayOrderId: "ord_bill48_fresh_2",
+      paymentSessionId: "session_bill48_fresh_2",
+      amount: 195.09,
+      currency: "INR",
+      mode: "Live",
+      status: "Pending",
+      integrationType: "ElementsSDK",
+      qrComponent: "upiQr",
+    });
+
+    render(
+      <InvoicePaymentCheckout
+        invoice={bill48}
+        onClose={jest.fn()}
+        onUpdated={jest.fn()}
+        canPay={true}
+        initialMethod="upi"
+      />
+    );
+
+    const cancelBtn = await screen.findByRole("button", { name: /Cancel Existing Payment/i });
+    fireEvent.click(cancelBtn);
+
+    await waitFor(() =>
+      expect(screen.getAllByText(/Waiting for Cashfree cancellation confirmation/i).length).toBeGreaterThan(0)
+    );
+    expect(paymentApi.cancelHospitalPaymentOrder).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: /Cancel Existing Payment/i })).not.toBeInTheDocument();
+
+    // Wait for bounded backoff polling (1200ms + 2000ms) to detect Cancelled and release balance.
+    await waitFor(
+      () => expect(screen.getByRole("button", { name: /^Generate UPI QR$/i })).toBeEnabled(),
+      { timeout: 6000 }
+    );
+    expect(paymentApi.cancelHospitalPaymentOrder).toHaveBeenCalledTimes(1);
+    expect(paymentApi.reconcileHospitalQrOrder).toHaveBeenCalledWith(
+      "266c6683444b4db58cb1c14d90849082",
+      { waitForPayment: false }
+    );
+
+    // Retry fresh UPI QR now works seamlessly.
+    fireEvent.click(screen.getByRole("button", { name: /^Generate UPI QR$/i }));
+    await screen.findByTestId("cashfree-upi-qr-mount");
+    await waitFor(() =>
+      expect(sdk.payMock).toHaveBeenCalledWith({
+        paymentMethod: sdk.component,
+        paymentSessionId: "session_bill48_fresh_2",
+        redirect: "if_required",
+      })
+    );
+  });
+
+  it("clears stale trackedQrOrderId blocker when Refresh payment status confirms backend release", async () => {
+    const sdk = createMockCashfreeElementsSdk();
+    window.Cashfree = sdk.factory;
+
+    const labBill = {
+      id: 49,
+      invoiceNumber: "BILL-49",
+      billingType: "Lab",
+      patientName: "Stale Blocker Patient",
+      totalAmount: 50,
+      paidAmount: 0,
+      balanceDue: 50,
+      status: "Pending",
+    };
+
+    paymentApi.fetchInvoiceForCheckout.mockResolvedValue(labBill);
+    paymentApi.fetchHospitalBillingOrders.mockResolvedValue({
+      billingId: 49,
+      totalAmount: 50,
+      paidAmount: 0,
+      outstandingAmount: 50,
+      reservedAmount: 0,
+      reservedPaymentLinkAmount: 0,
+      availableAmount: 50,
+      orders: [],
+      paymentLinks: [],
+    });
+
+    const err502 = new Error("Payment order or QR creation could not be confirmed.");
+    err502.status = 502;
+    err502.payload = {
+      localOrderId: "stale_502_order_1",
+      requiresReconciliation: true,
+    };
+    paymentApi.createHospitalQr.mockRejectedValueOnce(err502);
+
+    paymentApi.reconcileHospitalQrOrder.mockResolvedValueOnce({
+      localOrderId: "stale_502_order_1",
+      status: "Cancelled",
+      gatewayOrderStatus: "NOT_FOUND",
+      reservationReleased: true,
+      canRetryPayment: true,
+      paymentConfirmed: false,
+      message: "Reservation released cleanly.",
+    });
+
+    render(
+      <InvoicePaymentCheckout
+        invoice={labBill}
+        onClose={jest.fn()}
+        onUpdated={jest.fn()}
+        canPay={true}
+        initialMethod="upi"
+      />
+    );
+
+    const generateBtn = await screen.findByRole("button", { name: /^Generate UPI QR$/i });
+    await waitFor(() => expect(generateBtn).toBeEnabled());
+    fireEvent.click(generateBtn);
+
+    expect(
+      await screen.findByRole("button", { name: /Check status or cancel existing request first/i })
+    ).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: /Refresh payment status/i }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /^Generate UPI QR$/i })).toBeEnabled()
+    );
   });
 
   it("supports Manual Cash Payment submission and preserves reserved online balances", async () => {

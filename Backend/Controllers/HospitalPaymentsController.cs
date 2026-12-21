@@ -113,7 +113,8 @@ public sealed class HospitalPaymentsController : ControllerBase
             && x.CashfreeCredentialId > 0 && x.GatewayOrderId != null && x.GatewayOrderId != ""
             && !_db.HospitalPaymentLinks.Any(l => l.HospitalPaymentOrderId == x.Id)
             && (x.Status == "Creating" || x.Status == "Pending" || x.Status == "QrInitiating"
-                || x.Status == "QrIssued" || x.Status == "Expired" || x.Status == "Failed"));
+                || x.Status == "QrIssued" || x.Status == "Expired" || x.Status == "Failed"
+                || x.Status == "TerminationRequested"));
 
     [HttpGet("reconciliation/candidates")]
     [Authorize(Roles = "Admin")]
@@ -473,25 +474,50 @@ public sealed class HospitalPaymentsController : ControllerBase
 
         Response.Headers["Cache-Control"] = "no-store";
         var confirmed = await HasExactAllocationAsync(order, HttpContext.RequestAborted);
+        var isExpired = order.ExpiresAt.HasValue && order.ExpiresAt.Value <= DateTime.UtcNow;
+        var isTerminationPending = order.Status == "TerminationRequested";
+        var isCancelled = order.Status == "Cancelled";
+        var envAllowed = PaymentModePolicy.IsFinancialEnvironmentAllowed(null, _db, order.Mode);
+        var canResumePayment = !confirmed && order.Status == "Pending" &&
+            !isExpired && !string.IsNullOrWhiteSpace(order.PaymentSessionId) && envAllowed;
+        var canCancelOrder = !confirmed && !isCancelled && !isTerminationPending &&
+            order.Status is "Creating" or "Pending" or "QrInitiating" or "QrIssued" or "Expired" or "Failed";
+        var requiresReview = order.Status == "ReviewRequired" || (order.Status == "Captured" && !confirmed);
+
         return Ok(new
         {
             paymentConfirmed = confirmed,
             financialAllocationCompleted = confirmed,
             isSandbox = order.Mode == "Test",
             realPaymentConfirmed = confirmed && order.Mode == "Live",
-            requiresManualReview = order.Status == "ReviewRequired" || (order.Status == "Captured" && !confirmed),
+            requiresManualReview = requiresReview,
+            requiresReconciliation = requiresReview || isTerminationPending,
+            terminationRequested = isTerminationPending,
+            canCancelOrder,
+            canVerify = !confirmed && !isCancelled,
+            canResumePayment,
+            canRetryPayment = isCancelled,
+            reservationReleased = isCancelled,
             order.Mode,
             order.ExpiresAt,
-            isExpired = order.ExpiresAt.HasValue && order.ExpiresAt.Value <= DateTime.UtcNow,
+            isExpired,
             billingStatus = bill.Status,
             order.LocalOrderId,
+            gatewayOrderId = order.GatewayOrderId,
             order.BillingId,
             order.Amount,
             order.Currency,
             order.Status,
             order.GatewayPaymentId,
             order.CreatedAt,
-            order.PaidAt
+            order.PaidAt,
+            message = confirmed
+                ? "Payment verified and allocated."
+                : isCancelled
+                    ? "Order cancelled and reservation released."
+                    : isTerminationPending
+                        ? "Waiting for Cashfree cancellation confirmation."
+                        : "Awaiting verified payment confirmation."
         });
     }
     public sealed class VerifyCashfreePaymentRequest
@@ -531,6 +557,26 @@ public sealed class HospitalPaymentsController : ControllerBase
 
     private async Task<IActionResult> VerifyOrderAsync(HospitalPaymentOrder order, string? paymentId, CancellationToken ct)
     {
+        if (order.Status == "Cancelled")
+        {
+            return Ok(new
+            {
+                order.LocalOrderId,
+                gatewayOrderId = order.GatewayOrderId,
+                status = "Cancelled",
+                gatewayOrderStatus = "TERMINATED",
+                requiresReconciliation = false,
+                terminationRequested = false,
+                canCancelOrder = false,
+                canVerify = false,
+                canResumePayment = false,
+                canRetryPayment = true,
+                reservationReleased = true,
+                paymentConfirmed = false,
+                message = "Payment order is cancelled and its invoice balance is released."
+            });
+        }
+
         var result = await _allocationService.VerifyAndAllocateOrderAsync(order, paymentId, ct);
         if (result.StatusCode == 200 && string.Equals(order.Mode, PaymentModePolicy.LiveMode, StringComparison.Ordinal))
         {
@@ -539,6 +585,19 @@ public sealed class HospitalPaymentsController : ControllerBase
                 $"BillingId={order.BillingId}; LocalOrderId={order.LocalOrderId}; GatewayPaymentId={result.GatewayPaymentId}",
                 ct);
         }
+
+        if (result.StatusCode == 409 && result.Status == "AwaitingPayment")
+        {
+            var bill = await _db.Billings.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.Id == order.BillingId && x.HospitalId == order.HospitalId, ct);
+            if (bill != null)
+            {
+                var isQr = (order.IdempotencyKey?.StartsWith("qr:", StringComparison.OrdinalIgnoreCase) ?? false) ||
+                           order.Status is "QrInitiating" or "QrIssued";
+                return await _orderService.ReconcileOrderAsync(order.HospitalId, bill, order, isQr, waitForPayment: false, ct);
+            }
+        }
+
         return result.StatusCode switch
         {
             200 => Ok(new
@@ -546,16 +605,63 @@ public sealed class HospitalPaymentsController : ControllerBase
                 status = result.Status,
                 paymentStatus = result.PaymentStatus,
                 order.LocalOrderId,
+                gatewayOrderId = order.GatewayOrderId,
                 gatewayPaymentId = result.GatewayPaymentId,
                 order.Mode,
                 isSandbox = order.Mode == "Test",
                 paymentConfirmed = true,
                 financialAllocationCompleted = true,
-                realPaymentConfirmed = order.Mode == "Live"
+                realPaymentConfirmed = order.Mode == "Live",
+                gatewayOrderStatus = "PAID",
+                gatewayPaymentStatus = "SUCCESS",
+                terminationRequested = false,
+                requiresReconciliation = false,
+                canCancelOrder = false,
+                canVerify = false,
+                canResumePayment = false,
+                canRetryPayment = false,
+                reservationReleased = false,
+                message = result.Message
             }),
-            400 => BadRequest(new { message = result.Message }),
-            502 => StatusCode(502, new { status = result.Status, message = result.Message }),
-            _ => Conflict(new { status = result.Status, message = result.Message })
+            400 => BadRequest(new
+            {
+                order.LocalOrderId,
+                status = order.Status,
+                paymentConfirmed = false,
+                reservationReleased = false,
+                requiresReconciliation = true,
+                canCancelOrder = false,
+                canVerify = true,
+                canResumePayment = false,
+                canRetryPayment = false,
+                message = result.Message
+            }),
+            502 => StatusCode(502, new
+            {
+                order.LocalOrderId,
+                status = result.Status,
+                paymentConfirmed = false,
+                reservationReleased = false,
+                requiresReconciliation = true,
+                canCancelOrder = false,
+                canVerify = true,
+                canResumePayment = false,
+                canRetryPayment = false,
+                message = result.Message
+            }),
+            _ => Conflict(new
+            {
+                order.LocalOrderId,
+                status = result.Status,
+                paymentConfirmed = false,
+                reservationReleased = false,
+                requiresReconciliation = true,
+                canCancelOrder = false,
+                canVerify = true,
+                canResumePayment = false,
+                canRetryPayment = false,
+                message = result.Message
+            })
         };
     }
 

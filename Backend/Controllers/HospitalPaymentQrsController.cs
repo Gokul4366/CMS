@@ -415,7 +415,8 @@ public sealed class HospitalPaymentQrsController : ControllerBase
         string localOrderId,
         CancellationToken ct)
     {
-        Response.Headers["Cache-Control"] = "no-store";
+        Response.Headers["Cache-Control"] = "no-store, no-cache";
+        Response.Headers["Pragma"] = "no-cache";
 
         if (HospitalId <= 0)
             return Forbid();
@@ -569,6 +570,9 @@ public sealed class HospitalPaymentQrsController : ControllerBase
 
         var isTerminationPending = displayStatus == "TerminationRequested";
         var isCancelled = displayStatus == "Cancelled";
+        var (availability, _) = isCancelled
+            ? await _orders.GetInvoiceAvailabilityAsync(HospitalId, bill, ct)
+            : (null, null);
         var envAllowed = PaymentModePolicy.IsFinancialEnvironmentAllowed(null, _db, order.Mode);
         var canResumePayment = !paymentConfirmed && displayStatus == "Pending" &&
             !isExpired && !string.IsNullOrWhiteSpace(order.PaymentSessionId) && envAllowed;
@@ -605,7 +609,7 @@ public sealed class HospitalPaymentQrsController : ControllerBase
             isExpired,
             orderExpiresAtUtc = order.ExpiresAt,
             qrExpiryKnown = false,
-            canRequestReplacementQr = isCancelled,
+            canRequestReplacementQr = availability?.CanRetryPayment ?? false,
             reservationReleased = isCancelled,
             reservationReleaseConfirmed = isCancelled,
             recoveryRequired = !paymentConfirmed && !isCancelled && (isExpired || requiresReview || isTerminationPending),
@@ -614,7 +618,10 @@ public sealed class HospitalPaymentQrsController : ControllerBase
             canCancelOrder,
             canVerify,
             canResumePayment,
-            canRetryPayment = isCancelled,
+            canRetryPayment = availability?.CanRetryPayment ?? false,
+            availableAmount = availability?.AvailableAmount,
+            reservedAmount = availability?.ReservedAmount,
+            outstandingAmount = availability?.OutstandingAmount,
 
             paymentConfirmed,
 
@@ -657,7 +664,8 @@ public sealed class HospitalPaymentQrsController : ControllerBase
         [FromQuery] bool waitForPayment = false,
         CancellationToken ct = default)
     {
-        Response.Headers["Cache-Control"] = "no-store";
+        Response.Headers["Cache-Control"] = "no-store, no-cache";
+        Response.Headers["Pragma"] = "no-cache";
         if (HospitalId <= 0) return Forbid();
         if (!Guid.TryParseExact(localOrderId, "N", out _))
             return BadRequest(new { message = "Invalid local payment order ID." });

@@ -129,32 +129,64 @@ public sealed class HospitalCashfreeGatewayService
         return clean.Length > maxLength ? clean[..maxLength] : clean;
     }
 
+    private sealed record GatewayJsonResponse(
+        JsonElement Root,
+        string RequestId,
+        DateTime TimestampUtc,
+        string GatewayHost,
+        string ApiVersion);
+
+    private static string ReadGatewayRequestId(HttpResponseMessage response, string fallbackRequestId)
+    {
+        if (response.Headers.TryGetValues("x-request-id", out var reqIds))
+        {
+            var id = SanitizeGatewayText(reqIds.FirstOrDefault(), 100);
+            if (!string.IsNullOrWhiteSpace(id)) return id;
+        }
+        if (response.Headers.TryGetValues("x-cf-request-id", out var cfReqIds))
+        {
+            var id = SanitizeGatewayText(cfReqIds.FirstOrDefault(), 100);
+            if (!string.IsNullOrWhiteSpace(id)) return id;
+        }
+        return fallbackRequestId;
+    }
+
     private async Task<JsonElement> SendAsync(CashfreeMerchantCredential c,
+        HttpMethod method, string path, object? body, Guid? idempotencyKey,
+        CancellationToken ct, string apiVersion = ApiVersion) =>
+        (await SendCoreAsync(c, method, path, body, idempotencyKey, ct, apiVersion)).Root;
+
+    private async Task<GatewayJsonResponse> SendCoreAsync(CashfreeMerchantCredential c,
         HttpMethod method, string path, object? body, Guid? idempotencyKey,
         CancellationToken ct, string apiVersion = ApiVersion)
     {
         var baseUrl = PaymentModePolicy.GetGatewayBaseUrl(c.Mode);
+        var requestUri = new Uri(new Uri(baseUrl), path);
         using var client = _factory.CreateClient("CashfreePG");
-        using var request = new HttpRequestMessage(method, new Uri(new Uri(baseUrl), path));
+        using var request = new HttpRequestMessage(method, requestUri);
         var clientRequestId = Guid.NewGuid().ToString("N");
         request.Headers.Add("x-api-version", apiVersion);
         request.Headers.TryAddWithoutValidation("x-request-id", clientRequestId);
+        if (method == HttpMethod.Get)
+        {
+            // Gateway polling/reconciliation reads must never return stale proxy or handler responses.
+            request.Headers.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue
+            {
+                NoCache = true,
+                NoStore = true,
+                MustRevalidate = true
+            };
+            request.Headers.Pragma.ParseAdd("no-cache");
+        }
         request.Headers.Add("x-client-id", _store.DecryptAppId(c.EncryptedAppId));
         request.Headers.Add("x-client-secret", _store.DecryptSecretKey(c.EncryptedSecretKey));
         if (idempotencyKey.HasValue) request.Headers.Add("x-idempotency-key", idempotencyKey.Value.ToString());
         if (body != null) request.Content = new StringContent(JsonSerializer.Serialize(body, JsonOptions), Encoding.UTF8, "application/json");
         using var response = await client.SendAsync(request, ct);
+        var gatewayRequestId = ReadGatewayRequestId(response, clientRequestId);
+        var lookupTimestampUtc = DateTime.UtcNow;
         if (!response.IsSuccessStatusCode)
         {
-            string? gatewayRequestId = null;
-            if (response.Headers.TryGetValues("x-request-id", out var reqIds))
-                gatewayRequestId = SanitizeGatewayText(reqIds.FirstOrDefault(), 100);
-            if (string.IsNullOrWhiteSpace(gatewayRequestId) &&
-                response.Headers.TryGetValues("x-cf-request-id", out var cfReqIds))
-                gatewayRequestId = SanitizeGatewayText(cfReqIds.FirstOrDefault(), 100);
-            if (string.IsNullOrWhiteSpace(gatewayRequestId))
-                gatewayRequestId = clientRequestId;
-
             string? code = null;
             string? type = null;
             string? msg = null;
@@ -185,8 +217,8 @@ public sealed class HospitalCashfreeGatewayService
 
             var endpoint = path.Split('?', '#')[0];
             _logger?.LogWarning(
-                "Cashfree hospital gateway error. HospitalId={HospitalId}, Mode={Mode}, Endpoint={Endpoint}, HttpStatus={HttpStatus}, GatewayCode={GatewayCode}, GatewayType={GatewayType}, GatewayMessage={GatewayMessage}, RequestId={RequestId}",
-                c.HospitalId, c.Mode, endpoint, (int)response.StatusCode, code, type, msg, gatewayRequestId);
+                "Cashfree hospital gateway error. HospitalId={HospitalId}, CredentialId={CredentialId}, Mode={Mode}, GatewayHost={GatewayHost}, ApiVersion={ApiVersion}, Endpoint={Endpoint}, HttpStatus={HttpStatus}, GatewayCode={GatewayCode}, GatewayType={GatewayType}, GatewayMessage={GatewayMessage}, RequestReference={RequestReference}, LookupTimestampUtc={LookupTimestampUtc}",
+                c.HospitalId, c.Id, c.Mode, requestUri.Host, apiVersion, endpoint, (int)response.StatusCode, code, type, msg, gatewayRequestId, lookupTimestampUtc);
 
             throw new CashfreeGatewayException(
                 (int)response.StatusCode,
@@ -198,7 +230,7 @@ public sealed class HospitalCashfreeGatewayService
                 $"Cashfree request failed (HTTP {(int)response.StatusCode}){detail}. Reconcile uncertain mutations before retrying.");
         }
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
-        return doc.RootElement.Clone();
+        return new GatewayJsonResponse(doc.RootElement.Clone(), gatewayRequestId, lookupTimestampUtc, requestUri.Host, apiVersion);
     }
 
     private static string Id(string value)
@@ -214,6 +246,19 @@ public sealed class HospitalCashfreeGatewayService
         if (v.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(v.GetString())) return v.GetString()!;
         if (v.ValueKind == JsonValueKind.Number) return v.GetRawText();
         throw new InvalidOperationException($"Invalid Cashfree field: {name}.");
+    }
+    private static string? OptionalScalarText(JsonElement root, string name)
+    {
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty(name, out var v))
+            return null;
+        if (v.ValueKind == JsonValueKind.String)
+        {
+            var str = v.GetString();
+            return string.IsNullOrWhiteSpace(str) ? null : str.Trim();
+        }
+        if (v.ValueKind == JsonValueKind.Number)
+            return v.GetRawText();
+        return null;
     }
     private static void Amount(decimal amount)
     {
@@ -256,11 +301,27 @@ public sealed class HospitalCashfreeGatewayService
     }
 
     public async Task<JsonElement> FetchOrderAsync(int hospitalId, string mode,
-        string orderId, int credentialId, CancellationToken ct = default)
+        string orderId, int credentialId, CancellationToken ct = default,
+        string? expectedCfOrderId = null)
     {
         var c = await ResolveAsync(hospitalId, mode, credentialId, false, ct);
-        var result = await SendAsync(c, HttpMethod.Get, $"orders/{Id(orderId)}", null, null, ct);
+        var response = await SendCoreAsync(c, HttpMethod.Get, $"orders/{Id(orderId)}", null, null, ct);
+        var result = response.Root;
         if (Text(result, "order_id") != orderId) throw new InvalidOperationException("Order identity mismatch.");
+
+        var actualCfOrderId = OptionalScalarText(result, "cf_order_id");
+        if (!string.IsNullOrWhiteSpace(expectedCfOrderId) &&
+            !string.Equals(actualCfOrderId, expectedCfOrderId.Trim(), StringComparison.Ordinal))
+        {
+            _logger?.LogWarning(
+                "Cashfree hospital order cf_order_id mismatch. HospitalId={HospitalId}, CredentialId={CredentialId}, Mode={Mode}, GatewayHost={GatewayHost}, ApiVersion={ApiVersion}, GatewayOrderId={GatewayOrderId}, ExpectedCfOrderId={ExpectedCfOrderId}, ActualCfOrderId={ActualCfOrderId}, RequestReference={RequestReference}, LookupTimestampUtc={LookupTimestampUtc}",
+                c.HospitalId, c.Id, c.Mode, response.GatewayHost, response.ApiVersion, orderId, expectedCfOrderId.Trim(), actualCfOrderId ?? "MISSING", response.RequestId, response.TimestampUtc);
+            throw new InvalidOperationException("Order cf_order_id mismatch; reconcile before modifying order state.");
+        }
+
+        _logger?.LogInformation(
+            "Cashfree hospital order lookup succeeded. HospitalId={HospitalId}, CredentialId={CredentialId}, Mode={Mode}, GatewayHost={GatewayHost}, ApiVersion={ApiVersion}, GatewayOrderId={GatewayOrderId}, CfOrderId={CfOrderId}, GatewayOrderStatus={GatewayOrderStatus}, RequestReference={RequestReference}, LookupTimestampUtc={LookupTimestampUtc}",
+            c.HospitalId, c.Id, c.Mode, response.GatewayHost, response.ApiVersion, orderId, actualCfOrderId ?? "NONE", NormalizeGatewayStatus(OptionalScalarText(result, "order_status")) ?? "UNKNOWN", response.RequestId, response.TimestampUtc);
         return result;
     }
 
@@ -279,9 +340,17 @@ public sealed class HospitalCashfreeGatewayService
         string orderId, int credentialId, CancellationToken ct = default)
     {
         var c = await ResolveAsync(hospitalId, mode, credentialId, false, ct);
-        var result = await SendAsync(c, HttpMethod.Get, $"orders/{Id(orderId)}/payments", null, null, ct);
+        var response = await SendCoreAsync(c, HttpMethod.Get, $"orders/{Id(orderId)}/payments", null, null, ct);
+        var result = response.Root;
         if (result.ValueKind != JsonValueKind.Array || result.EnumerateArray().Any(p => Text(p, "order_id") != orderId))
             throw new InvalidOperationException("Invalid order payments response.");
+
+        var attemptStatuses = result.EnumerateArray()
+            .Select(p => NormalizeGatewayStatus(OptionalScalarText(p, "payment_status")) ?? "UNKNOWN")
+            .ToArray();
+        _logger?.LogInformation(
+            "Cashfree hospital order payments lookup succeeded. HospitalId={HospitalId}, CredentialId={CredentialId}, Mode={Mode}, GatewayHost={GatewayHost}, ApiVersion={ApiVersion}, GatewayOrderId={GatewayOrderId}, AttemptCount={AttemptCount}, PaymentAttemptStatuses={PaymentAttemptStatuses}, RequestReference={RequestReference}, LookupTimestampUtc={LookupTimestampUtc}",
+            c.HospitalId, c.Id, c.Mode, response.GatewayHost, response.ApiVersion, orderId, attemptStatuses.Length, attemptStatuses.Length == 0 ? "NONE" : string.Join(",", attemptStatuses), response.RequestId, response.TimestampUtc);
         return result;
     }
 
@@ -318,7 +387,8 @@ public sealed class HospitalCashfreeGatewayService
         bool HasTerminalFailedAttempt,
         string? ConflictMessage,
         JsonElement? RawOrder = null,
-        JsonElement? RawPayments = null);
+        JsonElement? RawPayments = null,
+        string? ObservedCfOrderId = null);
 
     /// <summary>
     /// Inspects both Cashfree Get Order and Get Payments for an Order APIs using the order's
@@ -331,7 +401,8 @@ public sealed class HospitalCashfreeGatewayService
         decimal expectedAmount,
         int credentialId,
         CancellationToken ct = default,
-        bool allowNotFoundOrder = false)
+        bool allowNotFoundOrder = false,
+        string? expectedCfOrderId = null)
     {
         Amount(expectedAmount);
         _ = Id(orderId);
@@ -340,7 +411,8 @@ public sealed class HospitalCashfreeGatewayService
         JsonElement remoteOrder;
         try
         {
-            remoteOrder = await FetchOrderAsync(hospitalId, mode, orderId, credentialId, ct);
+            remoteOrder = await FetchOrderAsync(
+                hospitalId, mode, orderId, credentialId, ct, expectedCfOrderId);
         }
         catch (CashfreeGatewayException ex) when (allowNotFoundOrder && ex.HttpStatusCode == 404)
         {
@@ -359,9 +431,11 @@ public sealed class HospitalCashfreeGatewayService
                 false,
                 null,
                 syntheticOrder.RootElement.Clone(),
-                emptyPayments.RootElement.Clone());
+                emptyPayments.RootElement.Clone(),
+                expectedCfOrderId);
         }
 
+        var observedCfOrderId = OptionalScalarText(remoteOrder, "cf_order_id");
         var orderCurrency = Text(remoteOrder, "order_currency");
         if (!string.Equals(orderCurrency, "INR", StringComparison.Ordinal) ||
             !remoteOrder.TryGetProperty("order_amount", out var ordAmtEl) ||
@@ -375,6 +449,7 @@ public sealed class HospitalCashfreeGatewayService
         var orderStatus = NormalizeGatewayStatus(Text(remoteOrder, "order_status")) ?? "UNKNOWN";
         var payments = await FetchOrderPaymentsAsync(hospitalId, mode, orderId, credentialId, ct);
         var attemptList = payments.EnumerateArray().ToList();
+        var attemptStatusSummary = new System.Collections.Generic.List<string>(attemptList.Count);
 
         var successfulAttempts = new System.Collections.Generic.List<JsonElement>();
         string? latestAttemptStatus = null;
@@ -390,6 +465,7 @@ public sealed class HospitalCashfreeGatewayService
                 ? psEl.GetString()
                 : null;
             var payStatus = NormalizeGatewayStatus(rawPayStatus) ?? "UNKNOWN";
+            attemptStatusSummary.Add(payStatus);
             latestAttemptStatus = payStatus;
 
             if (payStatus == "SUCCESS")
@@ -415,11 +491,19 @@ public sealed class HospitalCashfreeGatewayService
             blockingAttemptStatus ??= payStatus;
         }
 
+        OrderRecoveryInspection FinalizeInspection(OrderRecoveryInspection inspection)
+        {
+            _logger?.LogInformation(
+                "Cashfree hospital order recovery inspection completed. HospitalId={HospitalId}, CredentialId={CredentialId}, Mode={Mode}, ApiVersion={ApiVersion}, GatewayOrderId={GatewayOrderId}, CfOrderId={CfOrderId}, GatewayOrderStatus={GatewayOrderStatus}, PaymentAttemptStatuses={PaymentAttemptStatuses}, RecoveryState={RecoveryState}, LookupTimestampUtc={LookupTimestampUtc}",
+                hospitalId, credentialId, mode, ApiVersion, orderId, observedCfOrderId ?? "NONE", orderStatus, attemptStatusSummary.Count == 0 ? "NONE" : string.Join(",", attemptStatusSummary), inspection.State, DateTime.UtcNow);
+            return inspection;
+        }
+
         if (successfulAttempts.Count > 0)
         {
             if (successfulAttempts.Count != 1)
             {
-                return new OrderRecoveryInspection(
+                return FinalizeInspection(new OrderRecoveryInspection(
                     OrderRecoveryState.HasPendingOrUncertainPayment,
                     orderStatus,
                     null,
@@ -428,7 +512,8 @@ public sealed class HospitalCashfreeGatewayService
                     hasTerminalFailedAttempt,
                     "Multiple successful payment attempts found on Cashfree; manual reconciliation required.",
                     remoteOrder,
-                    payments);
+                    payments,
+                    observedCfOrderId));
             }
 
             var win = successfulAttempts[0];
@@ -443,7 +528,7 @@ public sealed class HospitalCashfreeGatewayService
                 !string.Equals(payCurrency, "INR", StringComparison.Ordinal) ||
                 !hasPayAmt)
             {
-                return new OrderRecoveryInspection(
+                return FinalizeInspection(new OrderRecoveryInspection(
                     OrderRecoveryState.Uncertain,
                     orderStatus,
                     null,
@@ -452,10 +537,11 @@ public sealed class HospitalCashfreeGatewayService
                     hasTerminalFailedAttempt,
                     "Successful gateway payment details do not match order amount or currency; reconcile manually.",
                     remoteOrder,
-                    payments);
+                    payments,
+                    observedCfOrderId));
             }
 
-            return new OrderRecoveryInspection(
+            return FinalizeInspection(new OrderRecoveryInspection(
                 OrderRecoveryState.Paid,
                 orderStatus,
                 cfPayId.Trim(),
@@ -464,7 +550,8 @@ public sealed class HospitalCashfreeGatewayService
                 hasTerminalFailedAttempt,
                 "Cashfree recorded a completed payment for this order.",
                 remoteOrder,
-                payments);
+                payments,
+                observedCfOrderId));
         }
 
         var remoteAmountPaid = remoteOrder.TryGetProperty("order_amount_paid", out var paidEl) &&
@@ -474,7 +561,7 @@ public sealed class HospitalCashfreeGatewayService
             : 0m;
         if (remoteAmountPaid > 0m)
         {
-            return new OrderRecoveryInspection(
+            return FinalizeInspection(new OrderRecoveryInspection(
                 OrderRecoveryState.Paid,
                 orderStatus,
                 null,
@@ -483,7 +570,8 @@ public sealed class HospitalCashfreeGatewayService
                 hasTerminalFailedAttempt,
                 "Cashfree reports paid funds on this order; reconcile payment allocation before retrying.",
                 remoteOrder,
-                payments);
+                payments,
+                observedCfOrderId));
         }
 
         if (!string.IsNullOrWhiteSpace(blockingAttemptStatus))
@@ -495,7 +583,7 @@ public sealed class HospitalCashfreeGatewayService
                 "FLAGGED" => "A flagged payment attempt requires Cashfree verification before cancelling or retrying.",
                 _ => $"An unresolved payment attempt (status: {blockingAttemptStatus}) exists on Cashfree. Reconcile before cancelling or retrying."
             };
-            return new OrderRecoveryInspection(
+            return FinalizeInspection(new OrderRecoveryInspection(
                 OrderRecoveryState.HasPendingOrUncertainPayment,
                 orderStatus,
                 null,
@@ -504,10 +592,11 @@ public sealed class HospitalCashfreeGatewayService
                 hasTerminalFailedAttempt,
                 conflictMsg,
                 remoteOrder,
-                payments);
+                payments,
+                observedCfOrderId));
         }
 
-        return orderStatus switch
+        return FinalizeInspection(orderStatus switch
         {
             "PAID" => new OrderRecoveryInspection(
                 OrderRecoveryState.Paid,
@@ -518,7 +607,8 @@ public sealed class HospitalCashfreeGatewayService
                 hasTerminalFailedAttempt,
                 "Cashfree order status is PAID; reconcile and allocate payment before retrying.",
                 remoteOrder,
-                payments),
+                payments,
+                observedCfOrderId),
             "TERMINATION_REQUESTED" => new OrderRecoveryInspection(
                 OrderRecoveryState.TerminationPending,
                 orderStatus,
@@ -528,7 +618,8 @@ public sealed class HospitalCashfreeGatewayService
                 hasTerminalFailedAttempt,
                 "Cashfree is processing cancellation for this order. Waiting for Cashfree cancellation confirmation.",
                 remoteOrder,
-                payments),
+                payments,
+                observedCfOrderId),
             "TERMINATED" or "EXPIRED" or "CANCELLED" => new OrderRecoveryInspection(
                 OrderRecoveryState.TerminatedOrExpiredUnpaid,
                 orderStatus,
@@ -538,7 +629,8 @@ public sealed class HospitalCashfreeGatewayService
                 hasTerminalFailedAttempt,
                 null,
                 remoteOrder,
-                payments),
+                payments,
+                observedCfOrderId),
             "ACTIVE" => new OrderRecoveryInspection(
                 OrderRecoveryState.ActivePayable,
                 orderStatus,
@@ -548,7 +640,8 @@ public sealed class HospitalCashfreeGatewayService
                 hasTerminalFailedAttempt,
                 null,
                 remoteOrder,
-                payments),
+                payments,
+                observedCfOrderId),
             _ => new OrderRecoveryInspection(
                 OrderRecoveryState.Uncertain,
                 orderStatus,
@@ -558,8 +651,9 @@ public sealed class HospitalCashfreeGatewayService
                 hasTerminalFailedAttempt,
                 $"Unrecognized Cashfree order status ({orderStatus}); reconcile before modifying reservations.",
                 remoteOrder,
-                payments)
-        };
+                payments,
+                observedCfOrderId)
+        });
     }
 
     /// <summary>
@@ -577,14 +671,15 @@ public sealed class HospitalCashfreeGatewayService
         int credentialId,
         Guid idempotencyKey,
         CancellationToken ct = default,
-        bool allowNotFoundOrder = false)
+        bool allowNotFoundOrder = false,
+        string? expectedCfOrderId = null)
     {
         MutationKey(idempotencyKey);
         _ = Id(orderId);
         var c = await ResolveAsync(hospitalId, mode, credentialId, false, ct);
 
         var inspection = await InspectOrderRecoveryAsync(
-            hospitalId, mode, orderId, expectedAmount, credentialId, ct, allowNotFoundOrder);
+            hospitalId, mode, orderId, expectedAmount, credentialId, ct, allowNotFoundOrder, expectedCfOrderId);
 
         if (inspection.State == OrderRecoveryState.TerminationPending)
         {
@@ -592,7 +687,7 @@ public sealed class HospitalCashfreeGatewayService
             {
                 await Task.Delay(150, ct);
                 inspection = await InspectOrderRecoveryAsync(
-                    hospitalId, mode, orderId, expectedAmount, credentialId, ct, allowNotFoundOrder: false);
+                    hospitalId, mode, orderId, expectedAmount, credentialId, ct, allowNotFoundOrder: false, expectedCfOrderId);
             }
             return inspection;
         }
@@ -604,14 +699,20 @@ public sealed class HospitalCashfreeGatewayService
             new { order_status = "TERMINATED" }, idempotencyKey, ct);
         if (Text(response, "order_id") != orderId)
             throw new InvalidOperationException("Order termination response identity mismatch.");
+        var patchCfOrderId = OptionalScalarText(response, "cf_order_id");
+        if (!string.IsNullOrWhiteSpace(expectedCfOrderId) &&
+            !string.Equals(patchCfOrderId, expectedCfOrderId.Trim(), StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("Order termination cf_order_id mismatch; reconcile before releasing reservation.");
+        }
 
         var after = await InspectOrderRecoveryAsync(
-            hospitalId, mode, orderId, expectedAmount, credentialId, ct, allowNotFoundOrder: false);
+            hospitalId, mode, orderId, expectedAmount, credentialId, ct, allowNotFoundOrder: false, expectedCfOrderId);
         for (var attempt = 0; after.State == OrderRecoveryState.TerminationPending && attempt < 3; attempt++)
         {
             await Task.Delay(200, ct);
             after = await InspectOrderRecoveryAsync(
-                hospitalId, mode, orderId, expectedAmount, credentialId, ct, allowNotFoundOrder: false);
+                hospitalId, mode, orderId, expectedAmount, credentialId, ct, allowNotFoundOrder: false, expectedCfOrderId);
         }
 
         return after;

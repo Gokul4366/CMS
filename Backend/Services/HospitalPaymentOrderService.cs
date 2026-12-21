@@ -714,7 +714,7 @@ public sealed class HospitalPaymentOrderService
                 {
                     var inspection = await _gateway.InspectOrderRecoveryAsync(
                         hospitalId, order.Mode, order.GatewayOrderId!, order.Amount,
-                        order.CashfreeCredentialId!.Value, ct);
+                        order.CashfreeCredentialId!.Value, ct, expectedCfOrderId: order.CfOrderId);
 
                     if (inspection.State == HospitalCashfreeGatewayService.OrderRecoveryState.TerminatedOrExpiredUnpaid)
                     {
@@ -726,6 +726,8 @@ public sealed class HospitalPaymentOrderService
                         if (attemptPass == 0)
                             continue;
 
+                        var (canRetryAfterRelease, refreshedBalance) =
+                            await ComputeCanRetryPaymentAsync(hospitalId, bill, true, ct);
                         return CreateRecoveryConflictResult(
                             order,
                             "Cancelled",
@@ -735,11 +737,12 @@ public sealed class HospitalPaymentOrderService
                             canCancelOrder: false,
                             canVerify: false,
                             canResumePayment: false,
-                            canRetryPayment: true,
+                            canRetryPayment: canRetryAfterRelease,
                             reservationReleased: true,
                             paymentConfirmed: false,
                             terminationRequested: false,
-                            "Previous Cashfree order expired or was cancelled and its reservation has been released. Retry to generate a fresh payment request.");
+                            "Previous Cashfree order expired or was cancelled and its reservation has been released. Retry to generate a fresh payment request.",
+                            refreshedBalance);
                     }
 
                     if (inspection.State != HospitalCashfreeGatewayService.OrderRecoveryState.ActivePayable)
@@ -1018,7 +1021,7 @@ public sealed class HospitalPaymentOrderService
             var allowNotFound = AllowNotFoundOrder(blockingOrder);
             var inspection = await _gateway.InspectOrderRecoveryAsync(
                 hospitalId, blockingOrder.Mode, blockingOrder.GatewayOrderId, blockingOrder.Amount,
-                blockingOrder.CashfreeCredentialId.Value, ct, allowNotFound);
+                blockingOrder.CashfreeCredentialId.Value, ct, allowNotFound, blockingOrder.CfOrderId);
 
             if (inspection.State == HospitalCashfreeGatewayService.OrderRecoveryState.TerminatedOrExpiredUnpaid)
             {
@@ -1296,7 +1299,7 @@ public sealed class HospitalPaymentOrderService
         {
             var inspection = await _gateway.InspectOrderRecoveryAsync(
                 hospitalId, previous.Mode, previous.GatewayOrderId, previous.Amount,
-                previous.CashfreeCredentialId.Value, ct, AllowNotFoundOrder(previous));
+                previous.CashfreeCredentialId.Value, ct, AllowNotFoundOrder(previous), previous.CfOrderId);
 
             if (inspection.State == HospitalCashfreeGatewayService.OrderRecoveryState.TerminatedOrExpiredUnpaid)
             {
@@ -1304,6 +1307,8 @@ public sealed class HospitalPaymentOrderService
                 if (conflict != null)
                     return conflict;
 
+                var (canRetryAfterRelease, refreshedBalance) =
+                    await ComputeCanRetryPaymentAsync(hospitalId, bill, true, ct);
                 return CreateRecoveryConflictResult(
                     previous,
                     "Cancelled",
@@ -1313,11 +1318,12 @@ public sealed class HospitalPaymentOrderService
                     canCancelOrder: false,
                     canVerify: false,
                     canResumePayment: false,
-                    canRetryPayment: true,
+                    canRetryPayment: canRetryAfterRelease,
                     reservationReleased: true,
                     paymentConfirmed: false,
                     terminationRequested: false,
-                    "Previous payment session expired or was terminated on Cashfree and its balance has been released. Start a fresh payment attempt.");
+                    "Previous payment session expired or was terminated on Cashfree and its balance has been released. Start a fresh payment attempt.",
+                    refreshedBalance);
             }
 
             if (inspection.State != HospitalCashfreeGatewayService.OrderRecoveryState.ActivePayable)
@@ -1684,6 +1690,59 @@ public sealed class HospitalPaymentOrderService
             available), null);
     }
 
+    public sealed record InvoiceAvailabilitySnapshot(
+        decimal AlreadyPaid,
+        decimal OutstandingAmount,
+        decimal ReservedAmount,
+        decimal AvailableAmount,
+        bool CanRetryPayment);
+
+    public sealed record BackgroundCancellationRecoveryResult(
+        string Outcome,
+        string LocalStatus,
+        string? GatewayOrderStatus,
+        string? GatewayPaymentStatus,
+        string? SuccessfulPaymentId,
+        bool ReservationReleased,
+        string Message);
+
+    public async Task<(InvoiceAvailabilitySnapshot? Snapshot, IActionResult? Error)> GetInvoiceAvailabilityAsync(
+        int hospitalId,
+        Billing bill,
+        CancellationToken ct = default)
+    {
+        if (hospitalId <= 0 || bill == null || bill.HospitalId != hospitalId)
+            return (null, new ForbidResult());
+
+        var (balance, balanceError) = await CalculateInvoiceBalanceAsync(hospitalId, bill, ct);
+        if (balanceError != null || balance == null)
+            return (null, balanceError);
+
+        var available = Math.Max(0m, balance.Available);
+        return (new InvoiceAvailabilitySnapshot(
+            balance.AlreadyPaid,
+            balance.Outstanding,
+            balance.TotalReserved,
+            available,
+            available > 0m), null);
+    }
+
+    private async Task<(bool CanRetryPayment, InvoiceBalanceSummary? Balance)> ComputeCanRetryPaymentAsync(
+        int hospitalId,
+        Billing bill,
+        bool cancelled,
+        CancellationToken ct)
+    {
+        if (!cancelled)
+            return (false, null);
+
+        var (balance, balanceError) = await CalculateInvoiceBalanceAsync(hospitalId, bill, ct);
+        if (balanceError != null || balance == null)
+            return (false, null);
+
+        return (balance.Available > 0m, balance);
+    }
+
     /// <summary>
     /// Returns non-secret Cashfree gateway availability and dynamic payment mode metadata
     /// for the hospital's billing staff.
@@ -1938,6 +1997,8 @@ public sealed class HospitalPaymentOrderService
 
         if (orderSnapshot.Status == "Cancelled")
         {
+            var (canRetryAfterRelease, refreshedBalance) =
+                await ComputeCanRetryPaymentAsync(hospitalId, bill, true, ct);
             return new OkObjectResult(new
             {
                 orderSnapshot.LocalOrderId,
@@ -1950,9 +2011,13 @@ public sealed class HospitalPaymentOrderService
                 canCancelOrder = false,
                 canVerify = false,
                 canResumePayment = false,
-                canRetryPayment = true,
+                canRetryPayment = canRetryAfterRelease,
                 reservationReleased = true,
+                reservationReleaseConfirmed = true,
                 paymentConfirmed = false,
+                availableAmount = refreshedBalance != null ? Math.Max(0m, refreshedBalance.Available) : (decimal?)null,
+                reservedAmount = refreshedBalance?.TotalReserved,
+                outstandingAmount = refreshedBalance?.Outstanding,
                 message = "Payment order is already cancelled and its invoice balance has been released."
             });
         }
@@ -1977,7 +2042,7 @@ public sealed class HospitalPaymentOrderService
             outcome = await _gateway.InspectAndTerminateOrderAsync(
                 hospitalId, orderSnapshot.Mode, orderSnapshot.GatewayOrderId,
                 orderSnapshot.Amount, orderSnapshot.CashfreeCredentialId.Value,
-                cancelKey, ct, AllowNotFoundOrder(orderSnapshot));
+                cancelKey, ct, AllowNotFoundOrder(orderSnapshot), orderSnapshot.CfOrderId);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -2096,6 +2161,8 @@ public sealed class HospitalPaymentOrderService
 
             if (updatedPending?.Status == "Cancelled")
             {
+                var (canRetryAfterRelease, refreshedBalance) =
+                    await ComputeCanRetryPaymentAsync(hospitalId, bill, true, ct);
                 return new OkObjectResult(new
                 {
                     orderSnapshot.LocalOrderId,
@@ -2108,11 +2175,37 @@ public sealed class HospitalPaymentOrderService
                     canCancelOrder = false,
                     canVerify = false,
                     canResumePayment = false,
-                    canRetryPayment = true,
+                    canRetryPayment = canRetryAfterRelease,
                     reservationReleased = true,
+                    reservationReleaseConfirmed = true,
                     paymentConfirmed = false,
+                    availableAmount = refreshedBalance != null ? Math.Max(0m, refreshedBalance.Available) : (decimal?)null,
+                    reservedAmount = refreshedBalance?.TotalReserved,
+                    outstandingAmount = refreshedBalance?.Outstanding,
                     message = "Order cancelled and invoice balance released."
                 });
+            }
+
+            if (updatedPending?.Status == "Captured")
+            {
+                var confirmed = _allocation != null &&
+                    await _allocation.HasExactOrderAllocationAsync(updatedPending, ct);
+                return CreateRecoveryConflictResult(
+                    updatedPending,
+                    confirmed ? "Captured" : "ReviewRequired",
+                    "PAID",
+                    "SUCCESS",
+                    requiresReconciliation: !confirmed,
+                    canCancelOrder: false,
+                    canVerify: !confirmed,
+                    canResumePayment: false,
+                    canRetryPayment: false,
+                    reservationReleased: false,
+                    paymentConfirmed: confirmed,
+                    terminationRequested: false,
+                    confirmed
+                        ? "Payment was completed on Cashfree and applied to this invoice."
+                        : "Order is marked captured and requires allocation verification.");
             }
 
             return new ObjectResult(new
@@ -2129,6 +2222,7 @@ public sealed class HospitalPaymentOrderService
                 canResumePayment = false,
                 canRetryPayment = false,
                 reservationReleased = false,
+                reservationReleaseConfirmed = false,
                 paymentConfirmed = false,
                 message = "Waiting for Cashfree cancellation confirmation. Check payment status shortly instead of repeating cancellation."
             })
@@ -2152,6 +2246,8 @@ public sealed class HospitalPaymentOrderService
         if (conflictResult != null)
             return conflictResult;
 
+        var (canRetryCancelled, cancelledBalance) =
+            await ComputeCanRetryPaymentAsync(hospitalId, bill, cancelled, ct);
         return new OkObjectResult(new
         {
             current!.LocalOrderId,
@@ -2164,9 +2260,13 @@ public sealed class HospitalPaymentOrderService
             canCancelOrder = false,
             canVerify = false,
             canResumePayment = false,
-            canRetryPayment = cancelled,
+            canRetryPayment = canRetryCancelled,
             reservationReleased = cancelled,
+            reservationReleaseConfirmed = cancelled,
             paymentConfirmed = false,
+            availableAmount = cancelledBalance != null ? Math.Max(0m, cancelledBalance.Available) : (decimal?)null,
+            reservedAmount = cancelledBalance?.TotalReserved,
+            outstandingAmount = cancelledBalance?.Outstanding,
             message = "Unpaid payment order cancelled and invoice reservation released."
         });
     }
@@ -2186,9 +2286,25 @@ public sealed class HospitalPaymentOrderService
     {
         try
         {
+            var allowNotFound = AllowNotFoundOrder(order);
             var inspection = await _gateway.InspectOrderRecoveryAsync(
                 hospitalId, order.Mode, order.GatewayOrderId!, order.Amount,
-                order.CashfreeCredentialId!.Value, ct, AllowNotFoundOrder(order));
+                order.CashfreeCredentialId!.Value, ct, allowNotFound, order.CfOrderId);
+
+            // Perform bounded non-mutating rechecks when Cashfree is mid-termination so a
+            // newly finalised TERMINATED/EXPIRED state releases immediately without re-PATCHing.
+            if (inspection.State == HospitalCashfreeGatewayService.OrderRecoveryState.TerminationPending)
+            {
+                for (var recheck = 0;
+                     inspection.State == HospitalCashfreeGatewayService.OrderRecoveryState.TerminationPending && recheck < 2;
+                     recheck++)
+                {
+                    await Task.Delay(150, ct);
+                    inspection = await _gateway.InspectOrderRecoveryAsync(
+                        hospitalId, order.Mode, order.GatewayOrderId!, order.Amount,
+                        order.CashfreeCredentialId.Value, ct, allowNotFoundOrder: false, order.CfOrderId);
+                }
+            }
 
             if (inspection.GatewayOrderStatus == "NOT_FOUND")
             {
@@ -2243,6 +2359,7 @@ public sealed class HospitalPaymentOrderService
                         canResumePayment = false,
                         canRetryPayment = false,
                         reservationReleased = false,
+                        reservationReleaseConfirmed = false,
                         paymentConfirmed = false,
                         message = inspection.ConflictMessage ?? "Cashfree order is paid; verify gateway payment identity before allocation."
                     });
@@ -2269,6 +2386,7 @@ public sealed class HospitalPaymentOrderService
                         canResumePayment = false,
                         canRetryPayment = false,
                         reservationReleased = false,
+                        reservationReleaseConfirmed = false,
                         paymentConfirmed = false,
                         message = allocResult.Message
                     });
@@ -2316,9 +2434,72 @@ public sealed class HospitalPaymentOrderService
 
             if (inspection.State == HospitalCashfreeGatewayService.OrderRecoveryState.TerminationPending)
             {
-                await MarkOrderTerminationRequestedUnderLockAsync(hospitalId, bill, order, ct);
+                var (_, lockedOrder, terminationConflict) =
+                    await MarkOrderTerminationRequestedUnderLockAsync(hospitalId, bill, order, ct);
+                if (terminationConflict != null)
+                    return terminationConflict;
+
                 var freshBill = await _db.Billings.AsNoTracking()
                     .SingleOrDefaultAsync(x => x.Id == order.BillingId && x.HospitalId == hospitalId, ct);
+
+                if (lockedOrder?.Status == "Cancelled")
+                {
+                    var (canRetryAfterRelease, refreshedBalance) =
+                        await ComputeCanRetryPaymentAsync(hospitalId, freshBill ?? bill, true, ct);
+                    return new OkObjectResult(new
+                    {
+                        lockedOrder.LocalOrderId,
+                        gatewayOrderId = lockedOrder.GatewayOrderId,
+                        lockedOrder.BillingId,
+                        status = "Cancelled",
+                        gatewayOrderStatus = "TERMINATED",
+                        gatewayPaymentStatus = inspection.GatewayPaymentStatus,
+                        qrAttemptExpired = true,
+                        awaitingPayment = false,
+                        terminationRequested = false,
+                        requiresReconciliation = false,
+                        paymentConfirmed = false,
+                        reservationReleased = true,
+                        reservationReleaseConfirmed = true,
+                        billingStatus = freshBill?.Status ?? bill.Status,
+                        canCancelOrder = false,
+                        canVerify = false,
+                        canResumePayment = false,
+                        canRetryPayment = canRetryAfterRelease,
+                        availableAmount = refreshedBalance != null ? Math.Max(0m, refreshedBalance.Available) : (decimal?)null,
+                        reservedAmount = refreshedBalance?.TotalReserved,
+                        outstandingAmount = refreshedBalance?.Outstanding,
+                        message = "Previous payment order is cancelled and its reservation has been released."
+                    });
+                }
+
+                if (lockedOrder?.Status == "Captured")
+                {
+                    var confirmed = _allocation != null &&
+                        await _allocation.HasExactOrderAllocationAsync(lockedOrder, ct);
+                    return new OkObjectResult(new
+                    {
+                        lockedOrder.LocalOrderId,
+                        gatewayOrderId = lockedOrder.GatewayOrderId,
+                        lockedOrder.GatewayPaymentId,
+                        lockedOrder.BillingId,
+                        status = confirmed ? "Captured" : "ReviewRequired",
+                        gatewayOrderStatus = "PAID",
+                        gatewayPaymentStatus = "SUCCESS",
+                        terminationRequested = false,
+                        requiresReconciliation = !confirmed,
+                        paymentConfirmed = confirmed,
+                        reservationReleased = false,
+                        reservationReleaseConfirmed = false,
+                        billingStatus = freshBill?.Status ?? bill.Status,
+                        canCancelOrder = false,
+                        canVerify = !confirmed,
+                        canResumePayment = false,
+                        canRetryPayment = false,
+                        message = confirmed ? "Payment verified and allocated." : "Payment requires reconciliation."
+                    });
+                }
+
                 return new OkObjectResult(new
                 {
                     order.LocalOrderId,
@@ -2351,6 +2532,8 @@ public sealed class HospitalPaymentOrderService
 
                 var freshBill = await _db.Billings.AsNoTracking()
                     .SingleOrDefaultAsync(x => x.Id == order.BillingId && x.HospitalId == hospitalId, ct);
+                var (canRetryAfterRelease, refreshedBalance) =
+                    await ComputeCanRetryPaymentAsync(hospitalId, freshBill ?? bill, cancelled, ct);
                 return new OkObjectResult(new
                 {
                     current!.LocalOrderId,
@@ -2370,7 +2553,10 @@ public sealed class HospitalPaymentOrderService
                     canCancelOrder = false,
                     canVerify = false,
                     canResumePayment = false,
-                    canRetryPayment = cancelled,
+                    canRetryPayment = canRetryAfterRelease,
+                    availableAmount = refreshedBalance != null ? Math.Max(0m, refreshedBalance.Available) : (decimal?)null,
+                    reservedAmount = refreshedBalance?.TotalReserved,
+                    outstandingAmount = refreshedBalance?.Outstanding,
                     message = "Previous payment order is terminated or expired on Cashfree and its reservation has been released. You can generate a new UPI QR or retry payment."
                 });
             }
@@ -2381,10 +2567,12 @@ public sealed class HospitalPaymentOrderService
                                      !string.IsNullOrWhiteSpace(psEl.GetString())
                 ? psEl.GetString()
                 : order.PaymentSessionId;
-            var recoveredCfOrderId = remoteOrder.TryGetProperty("cf_order_id", out var cfEl) &&
-                                     cfEl.ValueKind == JsonValueKind.String &&
-                                     !string.IsNullOrWhiteSpace(cfEl.GetString())
-                ? cfEl.GetString()
+            var recoveredCfOrderId = remoteOrder.TryGetProperty("cf_order_id", out var cfEl)
+                ? (cfEl.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(cfEl.GetString())
+                    ? cfEl.GetString()!.Trim()
+                    : cfEl.ValueKind == JsonValueKind.Number
+                        ? cfEl.GetRawText()
+                        : order.CfOrderId)
                 : order.CfOrderId;
             DateTime? recoveredExpiresAt = order.ExpiresAt;
             if (remoteOrder.TryGetProperty("order_expiry_time", out var expEl) &&
@@ -2562,6 +2750,202 @@ public sealed class HospitalPaymentOrderService
         }
     }
 
+    /// <summary>
+    /// Performs background cancellation reconciliation for a locally TerminationRequested hospital
+    /// payment order: validates order, bill, credential, and ledger invariants, verifies gateway
+    /// status + payment attempts without issuing repeat PATCH termination requests, and finalizes
+    /// cancellation only after confirming non-payable terminal status under a serializable lock.
+    /// </summary>
+    public async Task<BackgroundCancellationRecoveryResult> RecoverTerminationPendingOrderAsync(
+        int hospitalId,
+        long orderId,
+        CancellationToken ct = default)
+    {
+        if (hospitalId <= 0 || orderId <= 0)
+        {
+            return new BackgroundCancellationRecoveryResult(
+                "Skipped", "Unknown", null, null, null, false,
+                "Invalid hospital or order ID.");
+        }
+
+        var order = await _db.HospitalPaymentOrders.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == orderId && x.HospitalId == hospitalId, ct);
+
+        if (order == null)
+        {
+            return new BackgroundCancellationRecoveryResult(
+                "Skipped", "Missing", null, null, null, false,
+                "Hospital payment order not found.");
+        }
+
+        if (order.Status == "Cancelled")
+        {
+            return new BackgroundCancellationRecoveryResult(
+                "AlreadyCancelled", "Cancelled", "TERMINATED", null, null, true,
+                "Order was already cancelled.");
+        }
+
+        if (order.Status == "Captured")
+        {
+            return new BackgroundCancellationRecoveryResult(
+                "AlreadyCaptured", "Captured", "PAID", "SUCCESS", order.GatewayPaymentId, false,
+                "Order is already captured.");
+        }
+
+        if (order.Status != "TerminationRequested")
+        {
+            return new BackgroundCancellationRecoveryResult(
+                "Skipped", order.Status, null, null, order.GatewayPaymentId, false,
+                $"Order status ({order.Status}) is not pending termination.");
+        }
+
+        var bill = await _db.Billings.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == order.BillingId && x.HospitalId == hospitalId, ct);
+
+        if (bill == null ||
+            bill.BranchId != order.BranchId ||
+            bill.PatientId != order.PatientId ||
+            order.Currency != "INR" ||
+            order.Amount <= 0m ||
+            decimal.Round(order.Amount, 2) != order.Amount ||
+            string.IsNullOrWhiteSpace(order.GatewayOrderId) ||
+            order.CashfreeCredentialId is null or <= 0 ||
+            !PaymentModePolicy.IsValidMode(order.Mode) ||
+            !IsFinancialEnvironmentAllowed(order.Mode))
+        {
+            return new BackgroundCancellationRecoveryResult(
+                "RetainedUnresolved", order.Status, null, null, null, false,
+                "Order billing, amount, credential, or environment validation failed; reservation retained.");
+        }
+
+        var credential = await _db.CashfreeMerchantCredentials.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == order.CashfreeCredentialId.Value, ct);
+        if (credential == null ||
+            !credential.IsVerified ||
+            !credential.HasStoredCredentials() ||
+            !credential.MatchesHistoricalPayment(
+                CashfreeMerchantCredential.MerchantTypeHospital, hospitalId, order.Mode))
+        {
+            return new BackgroundCancellationRecoveryResult(
+                "RetainedUnresolved", order.Status, null, null, null, false,
+                "Pinned Cashfree merchant credential could not be verified; reservation retained.");
+        }
+
+        if (await _db.HospitalPaymentLinks.AsNoTracking().AnyAsync(x => x.HospitalPaymentOrderId == order.Id, ct) ||
+            await _db.HospitalPaymentTransactions.AsNoTracking().AnyAsync(x =>
+                x.HospitalPaymentOrderId == order.Id ||
+                (order.GatewayOrderId != null && x.GatewayOrderId == order.GatewayOrderId), ct) ||
+            await _db.PatientAppointmentPayments.AsNoTracking().AnyAsync(x =>
+                x.HospitalLocalOrderId == order.LocalOrderId &&
+                x.HospitalId == hospitalId &&
+                (x.GatewayPaymentVerified || x.AllocationCompleted || x.Status == "Captured"), ct))
+        {
+            return new BackgroundCancellationRecoveryResult(
+                "RetainedUnresolved", order.Status, null, null, null, false,
+                "Linked payment link or captured transaction already exists; reservation retained.");
+        }
+
+        HospitalCashfreeGatewayService.OrderRecoveryInspection inspection;
+        try
+        {
+            inspection = await _gateway.InspectOrderRecoveryAsync(
+                hospitalId,
+                order.Mode,
+                order.GatewayOrderId,
+                order.Amount,
+                order.CashfreeCredentialId.Value,
+                ct,
+                allowNotFoundOrder: false,
+                expectedCfOrderId: order.CfOrderId);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _db.ChangeTracker.Clear();
+            _logger.LogWarning(ex,
+                "Background cancellation gateway inspection failed; reservation retained. HospitalId={HospitalId}, OrderId={OrderId}, LocalOrderId={LocalOrderId}",
+                hospitalId, order.Id, order.LocalOrderId);
+            return new BackgroundCancellationRecoveryResult(
+                "RetainedUnresolved", order.Status, null, null, null, false,
+                "Gateway lookup failed or timed out; reservation retained.");
+        }
+
+        if (inspection.State == HospitalCashfreeGatewayService.OrderRecoveryState.Paid)
+        {
+            return new BackgroundCancellationRecoveryResult(
+                "PaidNeedsAllocation",
+                order.Status,
+                inspection.GatewayOrderStatus,
+                inspection.GatewayPaymentStatus,
+                inspection.SuccessfulPaymentId,
+                false,
+                inspection.ConflictMessage ?? "Cashfree order is paid; route to verified payment allocation.");
+        }
+
+        if (inspection.State == HospitalCashfreeGatewayService.OrderRecoveryState.TerminationPending)
+        {
+            return new BackgroundCancellationRecoveryResult(
+                "StillTerminationPending",
+                order.Status,
+                inspection.GatewayOrderStatus,
+                inspection.GatewayPaymentStatus,
+                null,
+                false,
+                "Cashfree still reports TERMINATION_REQUESTED; reservation retained.");
+        }
+
+        if (inspection.State != HospitalCashfreeGatewayService.OrderRecoveryState.TerminatedOrExpiredUnpaid)
+        {
+            return new BackgroundCancellationRecoveryResult(
+                "RetainedUnresolved",
+                order.Status,
+                inspection.GatewayOrderStatus,
+                inspection.GatewayPaymentStatus,
+                null,
+                false,
+                inspection.ConflictMessage ?? "Order is active or has unresolved payment attempts; reservation retained.");
+        }
+
+        var (cancelled, current, _) = await MarkOrderCancelledUnderLockAsync(hospitalId, bill, order, ct);
+        if (!cancelled || current == null)
+        {
+            var latest = await _db.HospitalPaymentOrders.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.Id == order.Id && x.HospitalId == hospitalId, ct);
+            if (latest?.Status == "Captured")
+            {
+                return new BackgroundCancellationRecoveryResult(
+                    "AlreadyCaptured", "Captured", "PAID", "SUCCESS", latest.GatewayPaymentId, false,
+                    "Order was concurrently captured and never cancelled.");
+            }
+            if (latest?.Status == "Cancelled")
+            {
+                return new BackgroundCancellationRecoveryResult(
+                    "AlreadyCancelled", "Cancelled", inspection.GatewayOrderStatus, inspection.GatewayPaymentStatus, null, true,
+                    "Order was concurrently cancelled.");
+            }
+            return new BackgroundCancellationRecoveryResult(
+                "RetainedUnresolved",
+                latest?.Status ?? order.Status,
+                inspection.GatewayOrderStatus,
+                inspection.GatewayPaymentStatus,
+                null,
+                false,
+                "Local cancellation lock detected a concurrent state or payment change; reservation retained.");
+        }
+
+        return new BackgroundCancellationRecoveryResult(
+            "Cancelled",
+            "Cancelled",
+            inspection.GatewayOrderStatus,
+            inspection.GatewayPaymentStatus,
+            null,
+            true,
+            "Verified unpaid terminated/expired order cancelled and reservation released.");
+    }
+
     private async Task<(bool Cancelled, HospitalPaymentOrder? Current, IActionResult? Conflict)>
         MarkOrderCancelledUnderLockAsync(
             int hospitalId,
@@ -2577,7 +2961,12 @@ public sealed class HospitalPaymentOrderService
 
         if (current == null || current.BillingId != bill.Id ||
             current.BranchId != bill.BranchId || current.PatientId != bill.PatientId ||
-            current.Amount != orderSnapshot.Amount)
+            current.Amount != orderSnapshot.Amount ||
+            current.Currency != "INR" ||
+            current.Mode != orderSnapshot.Mode ||
+            current.GatewayOrderId != orderSnapshot.GatewayOrderId ||
+            current.CashfreeCredentialId != orderSnapshot.CashfreeCredentialId ||
+            current.CfOrderId != orderSnapshot.CfOrderId)
         {
             return (false, null, CreateRecoveryConflictResult(
                 orderSnapshot, orderSnapshot.Status, null, null,
@@ -2597,7 +2986,10 @@ public sealed class HospitalPaymentOrderService
         }
 
         if (!IsCancellableOrder(current) ||
-            await _db.HospitalPaymentTransactions.AsNoTracking().AnyAsync(x => x.HospitalPaymentOrderId == current.Id, ct))
+            await _db.HospitalPaymentLinks.AsNoTracking().AnyAsync(x => x.HospitalPaymentOrderId == current.Id, ct) ||
+            await _db.HospitalPaymentTransactions.AsNoTracking().AnyAsync(x =>
+                x.HospitalPaymentOrderId == current.Id ||
+                (current.GatewayOrderId != null && x.GatewayOrderId == current.GatewayOrderId), ct))
         {
             var confirmed = current.Status == "Captured";
             _db.Entry(current).State = EntityState.Detached;
@@ -2696,7 +3088,8 @@ public sealed class HospitalPaymentOrderService
         bool reservationReleased,
         bool paymentConfirmed,
         bool terminationRequested,
-        string message) =>
+        string message,
+        InvoiceBalanceSummary? refreshedBalance = null) =>
         new ConflictObjectResult(new
         {
             localOrderId = order.LocalOrderId,
@@ -2711,7 +3104,11 @@ public sealed class HospitalPaymentOrderService
             canResumePayment,
             canRetryPayment,
             reservationReleased,
+            reservationReleaseConfirmed = reservationReleased,
             paymentConfirmed,
+            availableAmount = refreshedBalance != null ? Math.Max(0m, refreshedBalance.Available) : (decimal?)null,
+            reservedAmount = refreshedBalance?.TotalReserved,
+            outstandingAmount = refreshedBalance?.Outstanding,
             message
         });
 

@@ -853,13 +853,19 @@ export function InvoicePaymentCheckout({ invoice, onClose, onUpdated, canPay = t
         const recovery = readHospitalRecoveryState(res);
         if (stopped || !mountedRef.current) return;
         const status = String(state?.paymentStatus ?? state?.status ?? state?.orderStatus ?? '').toLowerCase();
-        if (recovery?.reservationReleased || recovery?.canRetryPayment || status === 'cancelled' || status === 'canceled') {
+        if (recovery?.reservationReleased || status === 'cancelled' || status === 'canceled') {
           setOrder(null);
           attempts.current = {};
           setTrackedQrOrderId('');
           setQrBlocker(null);
-          await refreshInvoice();
-          setNotice(recovery?.message || 'Previous payment order was cancelled or expired and the balance has been released. Click Generate UPI QR to retry.');
+          const { fresh, ordersData } = await refreshInvoice();
+          if (callback.current && fresh) await callback.current(fresh);
+          const hasRemainingAvailable = Number(ordersData?.availableAmount ?? 0) > 0 || recovery?.canRetryPayment;
+          setNotice(
+            hasRemainingAvailable
+              ? (recovery?.message || 'Previous payment order was cancelled or expired and the balance has been released. Click Generate UPI QR to retry.')
+              : 'Payment order was cancelled and its reservation released. Another active request still reserves the remaining invoice balance.'
+          );
           clearInterval(timer);
           return;
         }
@@ -977,9 +983,15 @@ export function InvoicePaymentCheckout({ invoice, onClose, onUpdated, canPay = t
         delete next[localOrderId];
         return next;
       });
-      await refreshInvoice();
+      const { fresh, ordersData } = await refreshInvoice();
+      if (callback.current && fresh) await callback.current(fresh);
       setError('');
-      setNotice(recovery.message || 'Unpaid payment request cancelled. You can now generate a UPI QR or choose another payment method.');
+      const hasRemainingAvailable = Number(ordersData?.availableAmount ?? 0) > 0 || recovery.canRetryPayment;
+      setNotice(
+        hasRemainingAvailable
+          ? (recovery.message || 'Unpaid payment request cancelled. You can now generate a UPI QR or choose another payment method.')
+          : 'Payment order cancelled and its reservation released. Another active request still reserves the remaining invoice balance.'
+      );
       return;
     }
 
@@ -1350,7 +1362,10 @@ export function InvoicePaymentCheckout({ invoice, onClose, onUpdated, canPay = t
       await applyOrderRecoveryOutcome(item.localOrderId, recovery);
       return;
     }
-    await applyOrderRecoveryOutcome(item.localOrderId, { ...recovery, reservationReleased: true });
+    await applyOrderRecoveryOutcome(item.localOrderId, {
+      ...recovery,
+      reservationReleased: recovery.reservationReleased ?? true,
+    });
   });
   const cancelExistingLink = item => execute(async () => {
     if (!canPay) throw new Error('You cannot cancel payment links for this invoice.');

@@ -333,6 +333,10 @@ internal sealed class TestCmsFixture : IDisposable
         services.AddScoped<HospitalPaymentLinkService>();
         services.AddScoped<HospitalRefundReconciliationService>();
         services.AddScoped<HospitalPaymentWebhookService>();
+        services.AddScoped<HospitalPaymentRecoveryLockService>();
+        services.AddScoped<HospitalPaymentRecoveryService>();
+        services.AddScoped<HospitalPaymentRecoveryExecutor>();
+        services.AddSingleton<HospitalReconciliationDiscoveryWorker>();
         services.AddScoped<CmsSubscriptionCashfreeService>();
         services.AddScoped<CmsCashfreeWebhookVerifier>();
         services.AddScoped<CmsCashfreeReconciliationService>();

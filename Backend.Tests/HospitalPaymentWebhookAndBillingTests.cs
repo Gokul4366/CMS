@@ -431,6 +431,10 @@ public sealed class HospitalPaymentWebhookAndBillingTests
                     payment_session_id = "session_pharm_live_1"
                 });
             }
+            if (req.Method == HttpMethod.Get && createdOrderId != null && path.EndsWith($"/orders/{createdOrderId}/payments"))
+            {
+                return StubHttpMessageHandler.Json(Array.Empty<object>());
+            }
             if (req.Method == HttpMethod.Get && createdOrderId != null && path.EndsWith($"/orders/{createdOrderId}"))
             {
                 return StubHttpMessageHandler.Json(new

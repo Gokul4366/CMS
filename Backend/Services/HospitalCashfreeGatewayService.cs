@@ -285,8 +285,340 @@ public sealed class HospitalCashfreeGatewayService
         return result;
     }
 
+    public static string? NormalizeGatewayStatus(string? status) =>
+        string.IsNullOrWhiteSpace(status) ? null : status.Trim().ToUpperInvariant();
+
     /// <summary>
-    /// Terminates an unpaid Cashfree order and confirms no live or successful
+    /// Cashfree PG v2023-08-01 definitive unpaid/abandoned payment attempt statuses.
+    /// Explicitly excludes INCOMPLETE, PENDING, FLAGGED, SUCCESS, and unknown values
+    /// so unsettled or ambiguous attempts never release invoice reservations prematurely.
+    /// </summary>
+    public static bool IsDefinitivelyUnpaidPaymentStatus(string? paymentStatus)
+    {
+        var normalized = NormalizeGatewayStatus(paymentStatus);
+        return normalized is "FAILED" or "USER_DROPPED" or "CANCELLED" or "VOID" or "NOT_ATTEMPTED";
+    }
+
+    public enum OrderRecoveryState
+    {
+        ActivePayable,
+        TerminatedOrExpiredUnpaid,
+        TerminationPending,
+        Paid,
+        HasPendingOrUncertainPayment,
+        Uncertain
+    }
+
+    public sealed record OrderRecoveryInspection(
+        OrderRecoveryState State,
+        string GatewayOrderStatus,
+        string? SuccessfulPaymentId,
+        string? GatewayPaymentStatus,
+        bool HasUninitiatedOrDroppedAttempts,
+        bool HasTerminalFailedAttempt,
+        string? ConflictMessage,
+        JsonElement? RawOrder = null,
+        JsonElement? RawPayments = null);
+
+    /// <summary>
+    /// Inspects both Cashfree Get Order and Get Payments for an Order APIs using the order's
+    /// pinned hospital credential, currency, and expected amount without modifying remote state.
+    /// </summary>
+    public async Task<OrderRecoveryInspection> InspectOrderRecoveryAsync(
+        int hospitalId,
+        string mode,
+        string orderId,
+        decimal expectedAmount,
+        int credentialId,
+        CancellationToken ct = default,
+        bool allowNotFoundOrder = false)
+    {
+        Amount(expectedAmount);
+        _ = Id(orderId);
+        _ = await ResolveAsync(hospitalId, mode, credentialId, false, ct);
+
+        JsonElement remoteOrder;
+        try
+        {
+            remoteOrder = await FetchOrderAsync(hospitalId, mode, orderId, credentialId, ct);
+        }
+        catch (CashfreeGatewayException ex) when (allowNotFoundOrder && ex.HttpStatusCode == 404)
+        {
+            using var syntheticOrder = JsonDocument.Parse(JsonSerializer.Serialize(new
+            {
+                order_id = orderId,
+                order_status = "NOT_FOUND"
+            }));
+            using var emptyPayments = JsonDocument.Parse("[]");
+            return new OrderRecoveryInspection(
+                OrderRecoveryState.TerminatedOrExpiredUnpaid,
+                "NOT_FOUND",
+                null,
+                null,
+                false,
+                false,
+                null,
+                syntheticOrder.RootElement.Clone(),
+                emptyPayments.RootElement.Clone());
+        }
+
+        var orderCurrency = Text(remoteOrder, "order_currency");
+        if (!string.Equals(orderCurrency, "INR", StringComparison.Ordinal) ||
+            !remoteOrder.TryGetProperty("order_amount", out var ordAmtEl) ||
+            ordAmtEl.ValueKind != JsonValueKind.Number ||
+            !ordAmtEl.TryGetDecimal(out var ordAmt) ||
+            ordAmt != expectedAmount)
+        {
+            throw new InvalidOperationException("Gateway order currency or amount mismatch; reconcile before retrying.");
+        }
+
+        var orderStatus = NormalizeGatewayStatus(Text(remoteOrder, "order_status")) ?? "UNKNOWN";
+        var payments = await FetchOrderPaymentsAsync(hospitalId, mode, orderId, credentialId, ct);
+        var attemptList = payments.EnumerateArray().ToList();
+
+        var successfulAttempts = new System.Collections.Generic.List<JsonElement>();
+        string? latestAttemptStatus = null;
+        string? blockingAttemptStatus = null;
+        var hasTerminalFailedAttempt = false;
+        var hasUninitiatedOrDroppedAttempts = false;
+
+        foreach (var attempt in attemptList)
+        {
+            var rawPayStatus = attempt.ValueKind == JsonValueKind.Object &&
+                               attempt.TryGetProperty("payment_status", out var psEl) &&
+                               psEl.ValueKind == JsonValueKind.String
+                ? psEl.GetString()
+                : null;
+            var payStatus = NormalizeGatewayStatus(rawPayStatus) ?? "UNKNOWN";
+            latestAttemptStatus = payStatus;
+
+            if (payStatus == "SUCCESS")
+            {
+                successfulAttempts.Add(attempt);
+                continue;
+            }
+
+            if (payStatus is "FAILED" or "USER_DROPPED" or "CANCELLED" or "VOID")
+            {
+                hasTerminalFailedAttempt = true;
+                hasUninitiatedOrDroppedAttempts = true;
+                continue;
+            }
+
+            if (payStatus == "NOT_ATTEMPTED")
+            {
+                hasUninitiatedOrDroppedAttempts = true;
+                continue;
+            }
+
+            // INCOMPLETE, PENDING, FLAGGED, or unknown attempt statuses must never be assumed unpaid.
+            blockingAttemptStatus ??= payStatus;
+        }
+
+        if (successfulAttempts.Count > 0)
+        {
+            if (successfulAttempts.Count != 1)
+            {
+                return new OrderRecoveryInspection(
+                    OrderRecoveryState.HasPendingOrUncertainPayment,
+                    orderStatus,
+                    null,
+                    "SUCCESS",
+                    hasUninitiatedOrDroppedAttempts,
+                    hasTerminalFailedAttempt,
+                    "Multiple successful payment attempts found on Cashfree; manual reconciliation required.",
+                    remoteOrder,
+                    payments);
+            }
+
+            var win = successfulAttempts[0];
+            var cfPayId = win.TryGetProperty("cf_payment_id", out var pidEl) ? (pidEl.ValueKind == JsonValueKind.Number ? pidEl.GetRawText() : pidEl.GetString()) : null;
+            var payCurrency = win.TryGetProperty("payment_currency", out var curEl) ? curEl.GetString() : null;
+            var hasPayAmt = win.TryGetProperty("payment_amount", out var amtEl) &&
+                            amtEl.ValueKind == JsonValueKind.Number &&
+                            amtEl.TryGetDecimal(out var payAmt) &&
+                            payAmt == expectedAmount;
+
+            if (string.IsNullOrWhiteSpace(cfPayId) ||
+                !string.Equals(payCurrency, "INR", StringComparison.Ordinal) ||
+                !hasPayAmt)
+            {
+                return new OrderRecoveryInspection(
+                    OrderRecoveryState.Uncertain,
+                    orderStatus,
+                    null,
+                    "SUCCESS",
+                    hasUninitiatedOrDroppedAttempts,
+                    hasTerminalFailedAttempt,
+                    "Successful gateway payment details do not match order amount or currency; reconcile manually.",
+                    remoteOrder,
+                    payments);
+            }
+
+            return new OrderRecoveryInspection(
+                OrderRecoveryState.Paid,
+                orderStatus,
+                cfPayId.Trim(),
+                "SUCCESS",
+                hasUninitiatedOrDroppedAttempts,
+                hasTerminalFailedAttempt,
+                "Cashfree recorded a completed payment for this order.",
+                remoteOrder,
+                payments);
+        }
+
+        var remoteAmountPaid = remoteOrder.TryGetProperty("order_amount_paid", out var paidEl) &&
+                               paidEl.ValueKind == JsonValueKind.Number &&
+                               paidEl.TryGetDecimal(out var paidDecimal)
+            ? paidDecimal
+            : 0m;
+        if (remoteAmountPaid > 0m)
+        {
+            return new OrderRecoveryInspection(
+                OrderRecoveryState.Paid,
+                orderStatus,
+                null,
+                latestAttemptStatus,
+                hasUninitiatedOrDroppedAttempts,
+                hasTerminalFailedAttempt,
+                "Cashfree reports paid funds on this order; reconcile payment allocation before retrying.",
+                remoteOrder,
+                payments);
+        }
+
+        if (!string.IsNullOrWhiteSpace(blockingAttemptStatus))
+        {
+            var conflictMsg = blockingAttemptStatus switch
+            {
+                "PENDING" => "A Cashfree payment attempt is currently pending bank confirmation. Check payment status before cancelling or retrying.",
+                "INCOMPLETE" => "An incomplete payment attempt exists on Cashfree and has not reached a terminal unpaid status. Reconcile before cancelling or retrying.",
+                "FLAGGED" => "A flagged payment attempt requires Cashfree verification before cancelling or retrying.",
+                _ => $"An unresolved payment attempt (status: {blockingAttemptStatus}) exists on Cashfree. Reconcile before cancelling or retrying."
+            };
+            return new OrderRecoveryInspection(
+                OrderRecoveryState.HasPendingOrUncertainPayment,
+                orderStatus,
+                null,
+                blockingAttemptStatus,
+                hasUninitiatedOrDroppedAttempts,
+                hasTerminalFailedAttempt,
+                conflictMsg,
+                remoteOrder,
+                payments);
+        }
+
+        return orderStatus switch
+        {
+            "PAID" => new OrderRecoveryInspection(
+                OrderRecoveryState.Paid,
+                orderStatus,
+                null,
+                latestAttemptStatus,
+                hasUninitiatedOrDroppedAttempts,
+                hasTerminalFailedAttempt,
+                "Cashfree order status is PAID; reconcile and allocate payment before retrying.",
+                remoteOrder,
+                payments),
+            "TERMINATION_REQUESTED" => new OrderRecoveryInspection(
+                OrderRecoveryState.TerminationPending,
+                orderStatus,
+                null,
+                latestAttemptStatus,
+                hasUninitiatedOrDroppedAttempts,
+                hasTerminalFailedAttempt,
+                "Cashfree is processing cancellation for this order. Waiting for Cashfree cancellation confirmation.",
+                remoteOrder,
+                payments),
+            "TERMINATED" or "EXPIRED" or "CANCELLED" => new OrderRecoveryInspection(
+                OrderRecoveryState.TerminatedOrExpiredUnpaid,
+                orderStatus,
+                null,
+                latestAttemptStatus,
+                hasUninitiatedOrDroppedAttempts,
+                hasTerminalFailedAttempt,
+                null,
+                remoteOrder,
+                payments),
+            "ACTIVE" => new OrderRecoveryInspection(
+                OrderRecoveryState.ActivePayable,
+                orderStatus,
+                null,
+                latestAttemptStatus,
+                hasUninitiatedOrDroppedAttempts,
+                hasTerminalFailedAttempt,
+                null,
+                remoteOrder,
+                payments),
+            _ => new OrderRecoveryInspection(
+                OrderRecoveryState.Uncertain,
+                orderStatus,
+                null,
+                latestAttemptStatus,
+                hasUninitiatedOrDroppedAttempts,
+                hasTerminalFailedAttempt,
+                $"Unrecognized Cashfree order status ({orderStatus}); reconcile before modifying reservations.",
+                remoteOrder,
+                payments)
+        };
+    }
+
+    /// <summary>
+    /// Safely inspects and terminates an unpaid Cashfree order using deterministic idempotency:
+    /// - ACTIVE (with zero live/incomplete/successful attempts): sends PATCH TERMINATED once and polls boundedly.
+    /// - TERMINATION_REQUESTED: never re-submits PATCH; polls boundedly and returns TerminationPending if still processing.
+    /// - TERMINATED / EXPIRED: confirms zero live/incomplete/successful attempts before allowing local release.
+    /// - PAID: returns Paid so callers verify and allocate rather than cancelling.
+    /// </summary>
+    public async Task<OrderRecoveryInspection> InspectAndTerminateOrderAsync(
+        int hospitalId,
+        string mode,
+        string orderId,
+        decimal expectedAmount,
+        int credentialId,
+        Guid idempotencyKey,
+        CancellationToken ct = default,
+        bool allowNotFoundOrder = false)
+    {
+        MutationKey(idempotencyKey);
+        _ = Id(orderId);
+        var c = await ResolveAsync(hospitalId, mode, credentialId, false, ct);
+
+        var inspection = await InspectOrderRecoveryAsync(
+            hospitalId, mode, orderId, expectedAmount, credentialId, ct, allowNotFoundOrder);
+
+        if (inspection.State == OrderRecoveryState.TerminationPending)
+        {
+            for (var attempt = 0; inspection.State == OrderRecoveryState.TerminationPending && attempt < 2; attempt++)
+            {
+                await Task.Delay(150, ct);
+                inspection = await InspectOrderRecoveryAsync(
+                    hospitalId, mode, orderId, expectedAmount, credentialId, ct, allowNotFoundOrder: false);
+            }
+            return inspection;
+        }
+
+        if (inspection.State != OrderRecoveryState.ActivePayable)
+            return inspection;
+
+        var response = await SendAsync(c, HttpMethod.Patch, $"orders/{Id(orderId)}",
+            new { order_status = "TERMINATED" }, idempotencyKey, ct);
+        if (Text(response, "order_id") != orderId)
+            throw new InvalidOperationException("Order termination response identity mismatch.");
+
+        var after = await InspectOrderRecoveryAsync(
+            hospitalId, mode, orderId, expectedAmount, credentialId, ct, allowNotFoundOrder: false);
+        for (var attempt = 0; after.State == OrderRecoveryState.TerminationPending && attempt < 3; attempt++)
+        {
+            await Task.Delay(200, ct);
+            after = await InspectOrderRecoveryAsync(
+                hospitalId, mode, orderId, expectedAmount, credentialId, ct, allowNotFoundOrder: false);
+        }
+
+        return after;
+    }
+
+    /// <summary>
+    /// Terminates an unpaid Cashfree order and confirms no live, incomplete, or successful
     /// payment exists before local invoice reservations are released.
     /// </summary>
     public async Task<JsonElement> TerminateOrderAsync(int hospitalId, string mode,
@@ -295,20 +627,15 @@ public sealed class HospitalCashfreeGatewayService
     {
         MutationKey(idempotencyKey);
         _ = Id(orderId);
-        var c = await ResolveAsync(hospitalId, mode, credentialId, false, ct);
 
-        async Task EnsureNoLiveOrSuccessfulPaymentsAsync()
-        {
-            var payments = await FetchOrderPaymentsAsync(hospitalId, mode, orderId, credentialId, ct);
-            if (payments.EnumerateArray().Any(p => Text(p, "payment_status") is not
-                    ("FAILED" or "USER_DROPPED" or "CANCELLED" or "VOID" or "NOT_ATTEMPTED" or "INCOMPLETE")))
-                throw new InvalidOperationException("Order has an active or successful payment attempt; reconcile before cancelling.");
-        }
+        var before = await FetchOrderAsync(hospitalId, mode, orderId, credentialId, ct)
+            .ContinueWith(t => t, TaskScheduler.Default);
 
-        JsonElement before;
+        // Preserve behavior when order lookup is optional (e.g. Creating/Failed) or derive expected amount from Cashfree order.
+        JsonElement initialOrder;
         try
         {
-            before = await FetchOrderAsync(hospitalId, mode, orderId, credentialId, ct);
+            initialOrder = await before;
         }
         catch (CashfreeGatewayException ex) when (allowNotFoundOrder && ex.HttpStatusCode == 404)
         {
@@ -320,32 +647,14 @@ public sealed class HospitalCashfreeGatewayService
             return synthetic.RootElement.Clone();
         }
 
-        await EnsureNoLiveOrSuccessfulPaymentsAsync();
+        var expectedAmount = initialOrder.GetProperty("order_amount").GetDecimal();
+        var outcome = await InspectAndTerminateOrderAsync(
+            hospitalId, mode, orderId, expectedAmount, credentialId, idempotencyKey, ct, allowNotFoundOrder);
 
-        var status = Text(before, "order_status");
-        if (status is "TERMINATED" or "EXPIRED")
-            return before;
-        if (status != "ACTIVE")
-            throw new InvalidOperationException("Order is not eligible for cancellation; reconcile first.");
+        if (outcome.State == OrderRecoveryState.TerminatedOrExpiredUnpaid && outcome.RawOrder.HasValue)
+            return outcome.RawOrder.Value;
 
-        var response = await SendAsync(c, HttpMethod.Patch, $"orders/{Id(orderId)}",
-            new { order_status = "TERMINATED" }, idempotencyKey, ct);
-        if (Text(response, "order_id") != orderId)
-            throw new InvalidOperationException("Order termination response identity mismatch.");
-
-        var confirmed = await FetchOrderAsync(hospitalId, mode, orderId, credentialId, ct);
-        var confirmedStatus = Text(confirmed, "order_status");
-        for (var attempt = 0; confirmedStatus == "TERMINATION_REQUESTED" && attempt < 2; attempt++)
-        {
-            await Task.Delay(300, ct);
-            confirmed = await FetchOrderAsync(hospitalId, mode, orderId, credentialId, ct);
-            confirmedStatus = Text(confirmed, "order_status");
-        }
-
-        await EnsureNoLiveOrSuccessfulPaymentsAsync();
-        if (confirmedStatus is not ("TERMINATED" or "EXPIRED"))
-            throw new InvalidOperationException("Order termination outcome requires reconciliation.");
-        return confirmed;
+        throw new InvalidOperationException(outcome.ConflictMessage ?? "Order termination outcome requires reconciliation.");
     }
 
     public async Task<bool> VerifyCapturedOrderPaymentAsync(int hospitalId, string mode,

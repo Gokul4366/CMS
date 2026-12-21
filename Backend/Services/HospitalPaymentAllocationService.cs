@@ -127,7 +127,7 @@ public sealed class HospitalPaymentAllocationService
             if (order.Status == "ReviewRequired")
                 return new(409, "ReviewRequired", "Resolve the existing manual review before allocation.", LocalOrderId: order.LocalOrderId);
 
-            if (order.Status is not ("Creating" or "Pending" or "QrInitiating" or "QrIssued" or "Expired" or "Failed"))
+            if (order.Status is not ("Creating" or "Pending" or "QrInitiating" or "QrIssued" or "Expired" or "Failed" or "TerminationRequested"))
                 return new(409, "ReviewRequired", "Unsupported order state.", LocalOrderId: order.LocalOrderId);
 
             // Always discover all successful attempts; never select one arbitrarily.

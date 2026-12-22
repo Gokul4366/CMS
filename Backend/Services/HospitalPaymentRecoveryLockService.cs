@@ -1,5 +1,6 @@
 ﻿
 using System;
+using System.Collections.Concurrent;
 using System.Data;
 using System.Security.Cryptography;
 using System.Text;
@@ -21,6 +22,7 @@ namespace AuthDemo.Services;
 /// </summary>
 public sealed class HospitalPaymentRecoveryLockService
 {
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> NonMySqlLocks = new(StringComparer.Ordinal);
     private readonly AppDbContext _db;
 
     public HospitalPaymentRecoveryLockService(AppDbContext db)
@@ -75,6 +77,30 @@ public sealed class HospitalPaymentRecoveryLockService
         var resource = CreateLockResource(
             hospitalId,
             gatewayPaymentId);
+
+        if (!_db.Database.IsMySql())
+        {
+            if (!string.Equals(_db.Database.ProviderName, "Microsoft.EntityFrameworkCore.Sqlite", StringComparison.Ordinal))
+                throw new InvalidOperationException("Unsupported database provider for payment recovery locking.");
+
+            var semKey = $"{connectionString}::{resource}";
+            var semaphore = NonMySqlLocks.GetOrAdd(semKey, _ => new SemaphoreSlim(1, 1));
+            if (!await semaphore.WaitAsync(0, cancellationToken).ConfigureAwait(false))
+                return null;
+
+            try
+            {
+                var nonMySqlTx = await _db.Database
+                    .BeginTransactionAsync(IsolationLevel.Serializable, cancellationToken)
+                    .ConfigureAwait(false);
+                return new PaymentRecoveryLockHandle(nonMySqlTx, semaphore);
+            }
+            catch
+            {
+                semaphore.Release();
+                throw;
+            }
+        }
 
         var lockConnection = new MySqlConnection(connectionString);
         bool acquired = false;
@@ -176,8 +202,9 @@ public sealed class HospitalPaymentRecoveryLockService
 public sealed class PaymentRecoveryLockHandle : IAsyncDisposable
 {
     private readonly IDbContextTransaction _transaction;
-    private readonly MySqlConnection _lockConnection;
-    private readonly string _resource;
+    private readonly MySqlConnection? _lockConnection;
+    private readonly string? _resource;
+    private readonly SemaphoreSlim? _nonMySqlSemaphore;
 
     private bool _completed;
     private bool _lockReleased;
@@ -193,6 +220,14 @@ public sealed class PaymentRecoveryLockHandle : IAsyncDisposable
         _resource = resource;
     }
 
+    internal PaymentRecoveryLockHandle(
+        IDbContextTransaction transaction,
+        SemaphoreSlim nonMySqlSemaphore)
+    {
+        _transaction = transaction;
+        _nonMySqlSemaphore = nonMySqlSemaphore;
+    }
+
     public async Task CommitAsync(
         CancellationToken cancellationToken = default)
     {
@@ -204,7 +239,7 @@ public sealed class PaymentRecoveryLockHandle : IAsyncDisposable
                 "Transaction has already been completed.");
         }
 
-        if (_lockConnection.State != ConnectionState.Open)
+        if (_lockConnection != null && _lockConnection.State != ConnectionState.Open)
         {
             throw new InvalidOperationException(
                 "The MySQL payment recovery lock connection was lost before commit.");
@@ -241,9 +276,16 @@ public sealed class PaymentRecoveryLockHandle : IAsyncDisposable
             return;
 
         _lockReleased = true;
-        await HospitalPaymentRecoveryLockService
-            .ReleaseOrClearPoolAsync(_lockConnection, _resource)
-            .ConfigureAwait(false);
+        if (_lockConnection != null && !string.IsNullOrEmpty(_resource))
+        {
+            await HospitalPaymentRecoveryLockService
+                .ReleaseOrClearPoolAsync(_lockConnection, _resource)
+                .ConfigureAwait(false);
+        }
+        else if (_nonMySqlSemaphore != null)
+        {
+            _nonMySqlSemaphore.Release();
+        }
     }
 
     private void ThrowIfDisposed()
@@ -279,7 +321,8 @@ public sealed class PaymentRecoveryLockHandle : IAsyncDisposable
             finally
             {
                 await _transaction.DisposeAsync().ConfigureAwait(false);
-                await _lockConnection.DisposeAsync().ConfigureAwait(false);
+                if (_lockConnection != null)
+                    await _lockConnection.DisposeAsync().ConfigureAwait(false);
             }
         }
     }

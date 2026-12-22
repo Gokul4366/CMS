@@ -56,7 +56,7 @@ public sealed class HospitalPaymentRecoveryExecutor
     // whether such a payment is safe to allocate. Never release funds here.
     private static bool IsRecoverableOrderState(string? status) =>
         status is "Creating" or "Pending" or "QrInitiating" or "QrIssued"
-            or "Expired" or "Failed";
+            or "Expired" or "Failed" or "TerminationRequested";
 
     private bool IsFinancialEnvironmentAllowed(string? mode) =>
         PaymentModePolicy.IsFinancialEnvironmentAllowed(_configuration, _db, mode, _environment);

@@ -189,7 +189,7 @@ public sealed class HospitalPaymentRecoveryService
                 !order.CashfreeCredentialId.HasValue ||
                 order.CashfreeCredentialId.Value <= 0 ||
                 order.Amount <= 0 || order.Currency != "INR" ||
-                order.Status is not ("Creating" or "Pending" or "QrInitiating" or "QrIssued" or "Expired" or "Failed"))
+                order.Status is not ("Creating" or "Pending" or "QrInitiating" or "QrIssued" or "Expired" or "Failed" or "TerminationRequested"))
             {
                 throw new InvalidOperationException(
                     "Hospital payment order is missing " +

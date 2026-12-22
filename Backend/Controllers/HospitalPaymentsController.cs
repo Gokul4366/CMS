@@ -412,7 +412,8 @@ public sealed class HospitalPaymentsController : ControllerBase
     [HttpGet("bills/{billingId:int}/orders")]
     public async Task<IActionResult> GetBillingOrders(int billingId, CancellationToken ct)
     {
-        Response.Headers["Cache-Control"] = "no-store";
+        Response.Headers["Cache-Control"] = "no-store, no-cache";
+        Response.Headers["Pragma"] = "no-cache";
         if (HospitalId <= 0)
             return Forbid();
         if (billingId <= 0)
@@ -431,7 +432,8 @@ public sealed class HospitalPaymentsController : ControllerBase
     [HttpPost("orders/{localOrderId}/cancel")]
     public async Task<IActionResult> CancelOrder(string localOrderId, CancellationToken ct)
     {
-        Response.Headers["Cache-Control"] = "no-store";
+        Response.Headers["Cache-Control"] = "no-store, no-cache";
+        Response.Headers["Pragma"] = "no-cache";
         if (HospitalId <= 0)
             return Forbid();
         if (string.IsNullOrWhiteSpace(localOrderId) || !Guid.TryParseExact(localOrderId, "N", out _))
@@ -453,6 +455,8 @@ public sealed class HospitalPaymentsController : ControllerBase
     [HttpGet("orders/{localOrderId}")]
     public async Task<IActionResult> GetOrderStatus(string localOrderId)
     {
+        Response.Headers["Cache-Control"] = "no-store, no-cache";
+        Response.Headers["Pragma"] = "no-cache";
         if (HospitalId <= 0)
             return Forbid();
 
@@ -472,11 +476,13 @@ public sealed class HospitalPaymentsController : ControllerBase
         if (bill == null || !CanAccessBill(bill) || bill.BranchId != order.BranchId || bill.PatientId != order.PatientId)
             return Forbid();
 
-        Response.Headers["Cache-Control"] = "no-store";
         var confirmed = await HasExactAllocationAsync(order, HttpContext.RequestAborted);
         var isExpired = order.ExpiresAt.HasValue && order.ExpiresAt.Value <= DateTime.UtcNow;
         var isTerminationPending = order.Status == "TerminationRequested";
         var isCancelled = order.Status == "Cancelled";
+        var (availability, _) = isCancelled
+            ? await _orderService.GetInvoiceAvailabilityAsync(HospitalId, bill, HttpContext.RequestAborted)
+            : (null, null);
         var envAllowed = PaymentModePolicy.IsFinancialEnvironmentAllowed(null, _db, order.Mode);
         var canResumePayment = !confirmed && order.Status == "Pending" &&
             !isExpired && !string.IsNullOrWhiteSpace(order.PaymentSessionId) && envAllowed;
@@ -496,8 +502,12 @@ public sealed class HospitalPaymentsController : ControllerBase
             canCancelOrder,
             canVerify = !confirmed && !isCancelled,
             canResumePayment,
-            canRetryPayment = isCancelled,
+            canRetryPayment = availability?.CanRetryPayment ?? false,
             reservationReleased = isCancelled,
+            reservationReleaseConfirmed = isCancelled,
+            availableAmount = availability?.AvailableAmount,
+            reservedAmount = availability?.ReservedAmount,
+            outstandingAmount = availability?.OutstandingAmount,
             order.Mode,
             order.ExpiresAt,
             isExpired,
@@ -529,6 +539,8 @@ public sealed class HospitalPaymentsController : ControllerBase
     [HttpPost("verify")]
     public async Task<IActionResult> Verify([FromBody] VerifyCashfreePaymentRequest dto, CancellationToken ct)
     {
+        Response.Headers["Cache-Control"] = "no-store, no-cache";
+        Response.Headers["Pragma"] = "no-cache";
         if (HospitalId <= 0) return Forbid();
         if (dto == null || string.IsNullOrWhiteSpace(dto.LocalOrderId))
             return BadRequest(new { message = "Valid LocalOrderId is required." });
@@ -559,6 +571,11 @@ public sealed class HospitalPaymentsController : ControllerBase
     {
         if (order.Status == "Cancelled")
         {
+            var cancelledBill = await _db.Billings.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.Id == order.BillingId && x.HospitalId == order.HospitalId, ct);
+            var (availability, _) = cancelledBill != null
+                ? await _orderService.GetInvoiceAvailabilityAsync(order.HospitalId, cancelledBill, ct)
+                : (null, null);
             return Ok(new
             {
                 order.LocalOrderId,
@@ -570,8 +587,12 @@ public sealed class HospitalPaymentsController : ControllerBase
                 canCancelOrder = false,
                 canVerify = false,
                 canResumePayment = false,
-                canRetryPayment = true,
+                canRetryPayment = availability?.CanRetryPayment ?? false,
                 reservationReleased = true,
+                reservationReleaseConfirmed = true,
+                availableAmount = availability?.AvailableAmount,
+                reservedAmount = availability?.ReservedAmount,
+                outstandingAmount = availability?.OutstandingAmount,
                 paymentConfirmed = false,
                 message = "Payment order is cancelled and its invoice balance is released."
             });

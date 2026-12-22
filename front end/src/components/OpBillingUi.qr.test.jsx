@@ -663,4 +663,131 @@ describe("Hospital Billing Cashfree Elements SDK upiQr & Manual Cash Checkout", 
     );
     expect(onClose).toHaveBeenCalled();
   });
+
+  it("refreshes billing state, clears blockers, calls onUpdated, and mints a fresh idempotencyKey after confirmed cancellation", async () => {
+    const bill48 = {
+      id: 48,
+      invoiceNumber: "BILL-48",
+      patientName: "Pharmacy Patient",
+      billingType: "Pharmacy",
+      totalAmount: 195.09,
+      paidAmount: 0,
+      balanceDue: 195.09,
+      status: "Pending",
+    };
+
+    const mockSdk = createMockCashfreeElementsSdk();
+    window.Cashfree = mockSdk.factory;
+
+    const termOrder = {
+      localOrderId: "266c6683444b4db58cb1c14d90849082",
+      gatewayOrderId: "hosp_266c6683444b4db58cb1c14d90849082",
+      amount: 195.09,
+      currency: "INR",
+      mode: "Live",
+      status: "TerminationRequested",
+      isQrOrder: true,
+      isTerminationPending: true,
+      terminationRequested: true,
+      requiresReconciliation: true,
+      canResumePayment: false,
+      canCancel: false,
+      canCancelOrder: false,
+      canVerify: true,
+    };
+
+    let released = false;
+    paymentApi.fetchInvoiceForCheckout.mockResolvedValue(bill48);
+    paymentApi.fetchHospitalBillingOrders.mockImplementation(async () => ({
+      billingId: 48,
+      totalAmount: 195.09,
+      paidAmount: 0,
+      outstandingAmount: 195.09,
+      reservedAmount: released ? 0 : 195.09,
+      reservedPaymentLinkAmount: 0,
+      availableAmount: released ? 195.09 : 0,
+      orders: released ? [] : [termOrder],
+      paymentLinks: [],
+    }));
+
+    paymentApi.reconcileHospitalQrOrder.mockImplementationOnce(async () => {
+      released = true;
+      return {
+        localOrderId: "266c6683444b4db58cb1c14d90849082",
+        status: "Cancelled",
+        gatewayOrderStatus: "TERMINATED",
+        terminationRequested: false,
+        requiresReconciliation: false,
+        reservationReleased: true,
+        reservationReleaseConfirmed: true,
+        canRetryPayment: true,
+        availableAmount: 195.09,
+        paymentConfirmed: false,
+        message: "Previous payment order is terminated or expired on Cashfree and its reservation has been released.",
+      };
+    });
+
+    paymentApi.createHospitalQr
+      .mockResolvedValueOnce({
+        localOrderId: "fresh_qr_after_term_1",
+        gatewayOrderId: "hosp_fresh_qr_after_term_1",
+        amount: 195.09,
+        currency: "INR",
+        mode: "Live",
+        paymentSessionId: "session_fresh_qr_1",
+      });
+
+    const onUpdated = jest.fn();
+    render(
+      <InvoicePaymentCheckout
+        invoice={bill48}
+        onClose={jest.fn()}
+        onUpdated={onUpdated}
+        canPay={true}
+        initialMethod="upi"
+      />
+    );
+
+    const generateDisabledBtn = await screen.findByRole("button", {
+      name: /Waiting for Cashfree cancellation confirmation/i,
+    });
+    expect(generateDisabledBtn).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: /Check Payment Status/i }));
+
+    const generateReadyBtn = await screen.findByRole("button", { name: /^Generate UPI QR$/i });
+    await waitFor(() => expect(generateReadyBtn).toBeEnabled());
+    expect(onUpdated).toHaveBeenCalledWith(expect.objectContaining({ id: 48 }));
+
+    await act(async () => {
+      fireEvent.click(generateReadyBtn);
+    });
+
+    await waitFor(() =>
+      expect(paymentApi.createHospitalQr).toHaveBeenCalledWith(
+        expect.objectContaining({
+          billingId: 48,
+          amount: 195.09,
+          idempotencyKey: expect.any(String),
+        })
+      )
+    );
+  });
+
+  it("keeps Generate UPI QR disabled when released order leaves remaining balance reserved by a second order", () => {
+    const partialReleaseState = paymentApi.readHospitalRecoveryState({
+      localOrderId: "order_rel_1",
+      status: "Cancelled",
+      gatewayOrderStatus: "TERMINATED",
+      reservationReleased: true,
+      reservationReleaseConfirmed: true,
+      canRetryPayment: false,
+      availableAmount: 0,
+      paymentConfirmed: false,
+    });
+
+    expect(partialReleaseState.reservationReleased).toBe(true);
+    expect(partialReleaseState.canRetryPayment).toBe(false);
+    expect(partialReleaseState.availableAmount).toBe(0);
+  });
 });

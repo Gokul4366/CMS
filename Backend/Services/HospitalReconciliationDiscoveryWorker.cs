@@ -36,7 +36,9 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
         string PaymentId, DateTime CreatedAtUtc, string Mode);
 
     private long _discoveryCursor;
+    private long _terminationDiscoveryCursor;
     private long _linkDiscoveryCursor;
+    private readonly SemaphoreSlim _nonMySqlLease = new(1, 1);
 
     public HospitalReconciliationDiscoveryWorker(
         IServiceScopeFactory scopes,
@@ -62,10 +64,12 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
             _config.GetValue("HospitalReconciliationWorker:IntervalMinutes", 30), 5, 1440);
         var automatic = _config.GetValue<bool>(
             "HospitalPaymentRecovery:AutomaticAllocationEnabled");
+        var cancellationRecovery = _config.GetValue<bool>(
+            "HospitalReconciliationWorker:CancellationRecoveryEnabled");
 
         _logger.LogWarning(
-            "Hospital reconciliation worker started. Automatic allocation enabled={Automatic}",
-            automatic);
+            "Hospital reconciliation worker started. AutomaticAllocationEnabled={Automatic}, CancellationRecoveryEnabled={CancellationRecovery}",
+            automatic, cancellationRecovery);
 
         using var timer = new PeriodicTimer(TimeSpan.FromMinutes(intervalMinutes));
         try
@@ -226,26 +230,192 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
         }
     }
 
+    private bool CancellationRecoveryEnabled() =>
+        _config.GetValue<bool>("HospitalReconciliationWorker:Enabled") &&
+        _config.GetValue<bool>("HospitalReconciliationWorker:CancellationRecoveryEnabled");
+
+    private async Task<(HashSet<long> HandledIds, List<Candidate> PaidCandidates)> DiscoverTerminationRequestsAsync(
+        AppDbContext db,
+        DateTime cutoff,
+        int limit,
+        string[] allowedModes,
+        MySqlConnection? lockConnection,
+        CancellationToken ct)
+    {
+        var handledIds = new HashSet<long>();
+        var paidCandidates = new List<Candidate>();
+        if (!CancellationRecoveryEnabled())
+            return (handledIds, paidCandidates);
+
+        var eligible = db.HospitalPaymentOrders.AsNoTracking()
+            .Where(x => x.CreatedAt <= cutoff && x.CashfreeCredentialId > 0 &&
+                x.GatewayOrderId != null && x.GatewayOrderId != "" &&
+                x.Currency == "INR" && x.Amount > 0m &&
+                !db.HospitalPaymentLinks.Any(link => link.HospitalPaymentOrderId == x.Id) &&
+                allowedModes.Contains(x.Mode) &&
+                x.Status == "TerminationRequested");
+
+        var orders = await eligible.Where(x => x.Id > _terminationDiscoveryCursor)
+            .OrderBy(x => x.Id).Take(limit).ToListAsync(ct);
+        if (orders.Count == 0)
+        {
+            _terminationDiscoveryCursor = 0;
+            orders = await eligible.OrderBy(x => x.Id).Take(limit).ToListAsync(ct);
+        }
+
+        if (orders.Count == 0)
+            return (handledIds, paidCandidates);
+
+        var statsByGroup = new Dictionary<(int HospitalId, string Mode), (int Checked, int Cancelled, int Pending, int Paid, int Retained)>();
+
+        foreach (var order in orders)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!CancellationRecoveryEnabled()) break;
+            if (lockConnection != null && lockConnection.State != ConnectionState.Open)
+            {
+                _logger.LogWarning("Reconciliation discovery lease connection dropped during termination recovery; stopping batch.");
+                break;
+            }
+            _terminationDiscoveryCursor = order.Id;
+            if (!IsModeAllowed(db, order.Mode)) break;
+
+            var key = (order.HospitalId, order.Mode);
+            statsByGroup.TryGetValue(key, out var counts);
+            counts.Checked++;
+
+            try
+            {
+                await using var itemScope = _scopes.CreateAsyncScope();
+                var orderService = itemScope.ServiceProvider.GetRequiredService<HospitalPaymentOrderService>();
+                using var lookup = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                lookup.CancelAfter(TimeSpan.FromSeconds(45));
+
+                var result = await orderService.RecoverTerminationPendingOrderAsync(
+                    order.HospitalId, order.Id, lookup.Token);
+
+                handledIds.Add(order.Id);
+
+                if (result.Outcome == "Cancelled" || result.Outcome == "AlreadyCancelled")
+                {
+                    counts.Cancelled++;
+                    _logger.LogInformation(
+                        "Background cancellation recovery finalized order. HospitalId={HospitalId}, OrderId={OrderId}, LocalOrderId={LocalOrderId}, Outcome={Outcome}, GatewayOrderStatus={GatewayOrderStatus}, ReservationReleased={ReservationReleased}",
+                        order.HospitalId, order.Id, order.LocalOrderId, result.Outcome, result.GatewayOrderStatus, result.ReservationReleased);
+                }
+                else if (result.Outcome == "StillTerminationPending")
+                {
+                    counts.Pending++;
+                    _logger.LogInformation(
+                        "Background cancellation recovery retained TerminationRequested order. HospitalId={HospitalId}, OrderId={OrderId}, LocalOrderId={LocalOrderId}, GatewayOrderStatus={GatewayOrderStatus}",
+                        order.HospitalId, order.Id, order.LocalOrderId, result.GatewayOrderStatus);
+                }
+                else if (result.Outcome == "PaidNeedsAllocation")
+                {
+                    counts.Paid++;
+                    var paymentId = result.SuccessfulPaymentId;
+                    if (!string.IsNullOrWhiteSpace(paymentId) &&
+                        paymentId.Length <= 150 &&
+                        paymentId == paymentId.Trim() &&
+                        !paymentId.Any(char.IsControl) &&
+                        (string.IsNullOrWhiteSpace(order.GatewayPaymentId) || order.GatewayPaymentId == paymentId))
+                    {
+                        var nowForRetry = DateTime.UtcNow;
+                        var latest = await db.HospitalPaymentRecoveryAttempts.AsNoTracking()
+                            .Where(a => a.HospitalId == order.HospitalId && a.GatewayPaymentId == paymentId)
+                            .OrderByDescending(a => a.AttemptNumber).FirstOrDefaultAsync(ct);
+                        if (latest == null || (latest.Status == "Failed" &&
+                            latest.NextRetryAtUtc != null && latest.NextRetryAtUtc <= nowForRetry))
+                        {
+                            paidCandidates.Add(new Candidate(
+                                order.HospitalId, "Order", order.Id, paymentId, order.CreatedAt, order.Mode));
+                        }
+                    }
+                    else
+                    {
+                        _logger.LogWarning(
+                            "Paid TerminationRequested order missing verified payment ID. HospitalId={HospitalId}, OrderId={OrderId}",
+                            order.HospitalId, order.Id);
+                    }
+                }
+                else
+                {
+                    counts.Retained++;
+                    _logger.LogWarning(
+                        "Background cancellation recovery retained reservation for unresolved order. HospitalId={HospitalId}, OrderId={OrderId}, Outcome={Outcome}, GatewayOrderStatus={GatewayOrderStatus}, GatewayPaymentStatus={GatewayPaymentStatus}",
+                        order.HospitalId, order.Id, result.Outcome, result.GatewayOrderStatus ?? "NONE", result.GatewayPaymentStatus ?? "NONE");
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                counts.Retained++;
+                _logger.LogWarning(ex,
+                    "Background cancellation recovery lookup incomplete; reservation retained. HospitalId={HospitalId}, LocalOrder={OrderId}",
+                    order.HospitalId, order.Id);
+            }
+
+            statsByGroup[key] = counts;
+        }
+
+        if (statsByGroup.Count > 0)
+        {
+            var now = DateTime.UtcNow;
+            foreach (var group in statsByGroup)
+            {
+                db.AuditLogs.Add(new AuditLog
+                {
+                    UserId = 0,
+                    UserName = "System",
+                    Role = "System",
+                    ClinicId = group.Key.HospitalId,
+                    Action = "HospitalCancellationRecovery",
+                    Timestamp = now,
+                    LoginTime = now,
+                    SystemAction = $"Mode={group.Key.Mode}; checked={group.Value.Checked}; " +
+                        $"cancelled={group.Value.Cancelled}; stillPending={group.Value.Pending}; " +
+                        $"paidCandidates={group.Value.Paid}; retained={group.Value.Retained}"
+                });
+            }
+            await db.SaveChangesAsync(ct);
+        }
+
+        return (handledIds, paidCandidates);
+    }
+
     private const string LockResource = "Adminclinic:HospitalReconciliationDiscovery:v1";
 
-    private async Task RunIterationAsync(CancellationToken ct)
+    public async Task RunIterationAsync(CancellationToken ct = default)
     {
         await using var scope = _scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
 
-        var connectionString = db.Database.GetConnectionString();
-        if (string.IsNullOrWhiteSpace(connectionString))
-            throw new InvalidOperationException("MySQL connection string is missing.");
-
-        // A MySQL session-scoped advisory lock on a dedicated connection prevents
-        // overlapping worker iterations across application instances.
-        await using var lockConnection = new MySqlConnection(connectionString);
-        await lockConnection.OpenAsync(ct);
+        var isMySql = db.Database.IsMySql();
+        MySqlConnection? lockConnection = null;
         var acquired = false;
         try
         {
-            acquired = await MySqlAdvisoryLockHelper.TryAcquireAsync(
-                lockConnection, LockResource, timeoutSeconds: 0, cancellationToken: ct);
+            if (isMySql)
+            {
+                var connectionString = db.Database.GetConnectionString();
+                if (string.IsNullOrWhiteSpace(connectionString))
+                    throw new InvalidOperationException("MySQL connection string is missing.");
+
+                // A MySQL session-scoped advisory lock on a dedicated connection prevents
+                // overlapping worker iterations across application instances.
+                lockConnection = new MySqlConnection(connectionString);
+                await lockConnection.OpenAsync(ct);
+                acquired = await MySqlAdvisoryLockHelper.TryAcquireAsync(
+                    lockConnection, LockResource, timeoutSeconds: 0, cancellationToken: ct);
+            }
+            else if (string.Equals(db.Database.ProviderName, "Microsoft.EntityFrameworkCore.Sqlite", StringComparison.Ordinal))
+            {
+                acquired = await _nonMySqlLease.WaitAsync(0, ct);
+            }
+            else
+            {
+                throw new InvalidOperationException("Unsupported database provider for reconciliation advisory locking.");
+            }
 
             if (!acquired)
             {
@@ -265,9 +435,17 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
             var minimumAge = Math.Clamp(
                 _config.GetValue("HospitalReconciliationWorker:MinimumAgeMinutes", 15),
                 1, 1440);
+            var cancellationMinimumAge = Math.Clamp(
+                _config.GetValue("HospitalReconciliationWorker:CancellationMinimumAgeMinutes", 2),
+                0, 1440);
             var cutoff = DateTime.UtcNow.AddMinutes(-minimumAge);
+            var cancellationCutoff = DateTime.UtcNow.AddMinutes(-cancellationMinimumAge);
             var limit = Math.Clamp(
                 _config.GetValue("HospitalReconciliationWorker:BatchSize", 10), 1, 25);
+
+            var (handledTerminationIds, terminationPaidCandidates) =
+                await DiscoverTerminationRequestsAsync(
+                    db, cancellationCutoff, limit, allowedModes, lockConnection, ct);
 
             await DiscoverLinksAsync(db, cutoff, limit, allowedModes, ct);
 
@@ -279,7 +457,8 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
                     allowedModes.Contains(x.Mode) &&
                     (x.Status == "Creating" || x.Status == "Pending" ||
                      x.Status == "QrInitiating" || x.Status == "QrIssued" ||
-                     x.Status == "Expired" || x.Status == "Failed"));
+                     x.Status == "Expired" || x.Status == "Failed" ||
+                     x.Status == "TerminationRequested"));
 
             var orders = await eligible.Where(x => x.Id > _discoveryCursor)
                 .OrderBy(x => x.Id).Take(limit).ToListAsync(ct);
@@ -289,12 +468,13 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
                 orders = await eligible.OrderBy(x => x.Id).Take(limit).ToListAsync(ct);
             }
 
-            var selected = new List<Candidate>();
+            var selected = new List<Candidate>(terminationPaidCandidates);
             foreach (var order in orders)
             {
                 ct.ThrowIfCancellationRequested();
                 if (!_config.GetValue<bool>("HospitalReconciliationWorker:Enabled")) break;
                 _discoveryCursor = order.Id;
+                if (handledTerminationIds.Contains(order.Id)) continue;
                 if (!IsModeAllowed(db, order.Mode)) break;
                 try
                 {
@@ -305,8 +485,28 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
                     lookup.CancelAfter(TimeSpan.FromSeconds(45));
                     var remoteOrder = await gateway.FetchOrderAsync(order.HospitalId,
                         order.Mode, order.GatewayOrderId!, order.CashfreeCredentialId!.Value,
-                        lookup.Token);
-                    if (ReadId(remoteOrder, "order_status") != "PAID") continue;
+                        lookup.Token, order.CfOrderId);
+                    var remoteOrderStatus = ReadId(remoteOrder, "order_status")?.Trim().ToUpperInvariant();
+
+                    // Separate cancellation reconciliation branch before the PAID-only filter so
+                    // TerminationRequested orders are recovered without starvation or manual PATCHes.
+                    if (order.Status == "TerminationRequested" && remoteOrderStatus != "PAID")
+                    {
+                        if (CancellationRecoveryEnabled() &&
+                            (lockConnection == null || lockConnection.State == ConnectionState.Open))
+                        {
+                            var orderService = gatewayScope.ServiceProvider
+                                .GetRequiredService<HospitalPaymentOrderService>();
+                            var cancellationResult = await orderService.RecoverTerminationPendingOrderAsync(
+                                order.HospitalId, order.Id, lookup.Token);
+                            _logger.LogInformation(
+                                "Discovery cancellation branch processed. HospitalId={HospitalId}, OrderId={OrderId}, Outcome={Outcome}, RemoteStatus={RemoteStatus}, ReservationReleased={ReservationReleased}",
+                                order.HospitalId, order.Id, cancellationResult.Outcome, remoteOrderStatus ?? "UNKNOWN", cancellationResult.ReservationReleased);
+                        }
+                        continue;
+                    }
+
+                    if (remoteOrderStatus != "PAID") continue;
                     if (ReadId(remoteOrder, "order_id") != order.GatewayOrderId ||
                         ReadId(remoteOrder, "order_currency") != "INR" ||
                         !HasAmount(remoteOrder, "order_amount", order.Amount))
@@ -421,7 +621,7 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
                         continue;
                     }
 
-                    if (lockConnection.State != ConnectionState.Open)
+                    if (lockConnection != null && lockConnection.State != ConnectionState.Open)
                     {
                         _logger.LogWarning("Reconciliation discovery lease connection dropped; stopping batch.");
                         break;
@@ -464,22 +664,30 @@ public sealed class HospitalReconciliationDiscoveryWorker : BackgroundService
         }
         finally
         {
-            if (acquired)
+            if (lockConnection != null)
             {
-                try
+                if (acquired)
                 {
-                    if (lockConnection.State != ConnectionState.Open ||
-                        !await MySqlAdvisoryLockHelper.TryReleaseAsync(lockConnection, LockResource))
+                    try
                     {
-                        _logger.LogWarning("Reconciliation discovery lock release incomplete; clearing pool.");
+                        if (lockConnection.State != ConnectionState.Open ||
+                            !await MySqlAdvisoryLockHelper.TryReleaseAsync(lockConnection, LockResource))
+                        {
+                            _logger.LogWarning("Reconciliation discovery lock release incomplete; clearing pool.");
+                            await MySqlAdvisoryLockHelper.ClearPoolIfMySqlAsync(lockConnection);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Failed to release reconciliation session lease.");
                         await MySqlAdvisoryLockHelper.ClearPoolIfMySqlAsync(lockConnection);
                     }
                 }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Failed to release reconciliation session lease.");
-                    await MySqlAdvisoryLockHelper.ClearPoolIfMySqlAsync(lockConnection);
-                }
+                await lockConnection.DisposeAsync();
+            }
+            else if (acquired)
+            {
+                _nonMySqlLease.Release();
             }
         }
 

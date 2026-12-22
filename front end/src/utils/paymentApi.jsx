@@ -495,6 +495,14 @@ export const readHospitalRecoveryState = (value) => {
     status === 'TerminationRequested' ||
     gatewayOrderStatus === 'TERMINATION_REQUESTED'
   );
+  const reservationReleased = Boolean(
+    payload.reservationReleased ||
+    payload.reservationReleaseConfirmed ||
+    status === 'Cancelled'
+  );
+  const canRetryPayment = typeof payload.canRetryPayment === 'boolean'
+    ? payload.canRetryPayment
+    : reservationReleased;
   return {
     localOrderId: String(payload.localOrderId ?? payload.LocalOrderId ?? '').trim(),
     status,
@@ -514,8 +522,9 @@ export const readHospitalRecoveryState = (value) => {
     canResumePayment: Boolean(
       payload.canResumePayment ?? (payload.canResumeQr || payload.canResumeCheckout)
     ),
-    canRetryPayment: Boolean(payload.canRetryPayment || payload.reservationReleased || status === 'Cancelled'),
-    reservationReleased: Boolean(payload.reservationReleased || payload.reservationReleaseConfirmed || status === 'Cancelled'),
+    canRetryPayment,
+    reservationReleased,
+    availableAmount: payload.availableAmount != null ? Number(payload.availableAmount) : null,
     paymentConfirmed: Boolean(payload.paymentConfirmed),
     message: typeof payload.message === 'string' ? payload.message : '',
   };
